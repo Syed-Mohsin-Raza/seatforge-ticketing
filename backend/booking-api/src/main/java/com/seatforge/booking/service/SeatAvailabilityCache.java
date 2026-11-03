@@ -20,6 +20,7 @@ public class SeatAvailabilityCache {
     private static final Logger log = LoggerFactory.getLogger(SeatAvailabilityCache.class);
     private static final Duration BASE_TTL = Duration.ofSeconds(60);
     private static final Duration JITTER_MAX = Duration.ofSeconds(15);
+    private static final Duration TTL = Duration.ofSeconds(60);
 
     private Duration ttlWithJitter() {
         long jitterMillis = java.util.concurrent.ThreadLocalRandom.current()
@@ -49,33 +50,6 @@ public class SeatAvailabilityCache {
         this.summaryMisses = meterRegistry.counter("seat.cache.summary.misses");
     }
 
-    public Optional<List<SeatResponse>> get(Long eventId) {
-        String key = key(eventId);
-        String json = redis.opsForValue().get(key);
-        if (json == null) {
-            return Optional.empty();
-        }
-        try {
-            List<SeatResponse> seats = jsonMapper.readValue(
-                    json,
-                    jsonMapper.getTypeFactory().constructCollectionType(List.class, SeatResponse.class));
-            return Optional.of(seats);
-        } catch (Exception e) {
-            log.warn("Cache deserialization failed for event {}, evicting key", eventId, e);
-            redis.delete(key);
-            return Optional.empty();
-        }
-    }
-
-    public void put(Long eventId, List<SeatResponse> seats) {
-        try {
-            String json = jsonMapper.writeValueAsString(seats);
-            redis.opsForValue().set(key(eventId), json, ttlWithJitter());
-            cacheWrites.increment();
-        } catch (Exception e) {
-            log.warn("Cache serialization failed for event {}, skipping cache", eventId, e);
-        }
-    }
 
     public void invalidate(Long eventId) {
         redis.delete(key(eventId));
@@ -134,6 +108,30 @@ public class SeatAvailabilityCache {
     }
     public void recordSummaryMiss() {
         summaryMisses.increment();
+    }
+
+    public Optional<List<SeatResponse>> getByKey(String key) {
+        String json = redis.opsForValue().get(key);
+        if (json == null) return Optional.empty();
+        try {
+            return Optional.of(jsonMapper.readValue(
+                    json,
+                    jsonMapper.getTypeFactory().constructCollectionType(List.class, SeatResponse.class)));
+        } catch (Exception e) {
+            log.warn("Cache deserialization failed for key {}, evicting", key, e);
+            redis.delete(key);
+            return Optional.empty();
+        }
+    }
+
+    public void putByKey(String key, List<SeatResponse> seats) {
+        try {
+            String json = jsonMapper.writeValueAsString(seats);
+            redis.opsForValue().set(key, json, TTL);
+            cacheWrites.increment();
+        } catch (Exception e) {
+            log.warn("Cache serialization failed for key {}", key, e);
+        }
     }
 
 }

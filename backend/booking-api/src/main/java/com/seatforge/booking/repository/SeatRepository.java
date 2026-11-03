@@ -17,6 +17,7 @@ public interface SeatRepository extends JpaRepository<Seat, Long> {
     Optional<Seat> findByIdForUpdate(@Param("id") Long id);
 
     List<Seat> findByEventId(Long eventId);
+    org.springframework.data.domain.Page<Seat> findByEventId(Long eventId, org.springframework.data.domain.Pageable pageable);
 
     @Query("""
     SELECT s,
