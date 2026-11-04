@@ -49,35 +49,4 @@ class SeatAvailabilityCacheIntegrationTest {
         cache.invalidate(eventId);
     }
 
-    @Disabled("Requires JWT auth; end-to-end verified manually with curl")
-    @Test
-    void firstReadIsCacheMissSecondIsHit() {
-        ResponseEntity<String> first = restTemplate.getForEntity(
-                "/api/v1/events/" + eventId + "/seats", String.class);
-        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(first.getHeaders().getFirst("X-Cache")).isEqualTo("MISS");
-
-        ResponseEntity<String> second = restTemplate.getForEntity(
-                "/api/v1/events/" + eventId + "/seats", String.class);
-        assertThat(second.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(second.getHeaders().getFirst("X-Cache")).isEqualTo("HIT");
-    }
-
-    @Disabled("Requires hold-svc; will be replaced with in-process gRPC fake in a follow-up")
-    @Test
-    void holdInvalidatesCache() {
-        // Populate cache
-        restTemplate.getForEntity("/api/v1/events/" + eventId + "/seats", String.class);
-
-        // Hold seat
-        restTemplate.postForEntity(
-                "/api/v1/bookings/holds",
-                new com.seatforge.booking.web.dto.HoldSeatRequest(seatId),
-                String.class);
-
-        // Next read should be a MISS (cache was invalidated)
-        ResponseEntity<String> after = restTemplate.getForEntity(
-                "/api/v1/events/" + eventId + "/seats", String.class);
-        assertThat(after.getHeaders().getFirst("X-Cache")).isEqualTo("MISS");
-    }
 }
