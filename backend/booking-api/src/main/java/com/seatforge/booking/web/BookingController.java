@@ -55,11 +55,19 @@ public class BookingController {
         return ResponseEntity.noContent().build();
     }
 
+    @GetMapping("/{id}")
+    public ResponseEntity<BookingResponse> get(
+            @AuthenticationPrincipal AuthenticatedUser user,
+            @PathVariable Long id) {
+        Booking booking = reservationService.findOwnedBooking(id, user.userId());
+        return ResponseEntity.ok(toResponse(booking));
+    }
+
     private BookingResponse toResponse(Booking b) {
         return new BookingResponse(
                 b.getId(), b.getSeat().getId(), b.getEvent().getId(),
                 b.getUserId(), b.getStatus().name(),
-                b.getHoldExpiresAt(), b.getCreatedAt()
+                b.getHoldExpiresAt(), b.getPaymentAuthorizationId(), b.getCreatedAt()
         );
     }
 }

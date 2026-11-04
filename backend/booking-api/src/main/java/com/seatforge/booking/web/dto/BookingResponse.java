@@ -9,5 +9,6 @@ public record BookingResponse(
         String userId,
         String status,
         Instant holdExpiresAt,
+        String paymentAuthorizationId,
         Instant createdAt
 ) {}

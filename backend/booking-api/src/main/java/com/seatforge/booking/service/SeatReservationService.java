@@ -190,4 +190,16 @@ public class SeatReservationService {
                 saved.getUserId()));
         return saved;
     }
+
+    @Transactional(readOnly = true)
+    public Booking findOwnedBooking(Long bookingId, UUID authenticatedUserId) {
+        Booking booking = bookingRepository.findByIdWithSeatAndEvent(bookingId)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Booking not found: " + bookingId));
+        if (!booking.getUserId().equals(authenticatedUserId.toString())) {
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Booking does not belong to authenticated user");
+        }
+        return booking;
+    }
 }
