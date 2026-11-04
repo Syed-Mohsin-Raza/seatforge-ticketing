@@ -101,6 +101,16 @@ The 700 VU run recorded one dropped connection, which was not investigated.
   successful k6 holds with at most one error.
 - No architectural change is justified by these numbers.
 
+**Added 2026-11-04 (post-ADR):** seat-list caching was attempted and removed.
+The initial design cached the seat listing per `(eventId, page, size)` with a
+60-second TTL, but the invalidation path (`SeatReservationService`) only knew
+the `eventId`, so holds never evicted the cached page and back-navigation
+served stale `AVAILABLE` seats for up to the TTL. The cache was bypassed
+rather than fixed (commit `a46bf12`). Summary caching (per-event seat counts)
+remains in place and invalidates correctly. Re-enabling seat-list caching
+requires a key-aware invalidation strategy (Redis set of page keys per event)
+and should be documented as an ADR addendum when it lands.
+
 ## Follow-up
 
 - Verify the invariants after a load run with SQL: no seat has more than one

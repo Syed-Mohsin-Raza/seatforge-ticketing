@@ -179,29 +179,27 @@ the booking owner.
 
 ## Disabled tests
 
-Three test classes were disabled during this milestone because they
-exercise the booking flow, which now requires a JWT and a running
-hold-svc and payment-svc:
+*Updated 2026-11-04: the original list had 5 tests. After bypassing the seat-list cache
+(see ADR-0002 consequence) and re-enabling the request-validation test, 2 remain disabled.*
 
-- `BookingControllerIntegrationTest` — 2 tests
-- `SeatAvailabilityCacheIntegrationTest` — 2 tests
-  (`holdInvalidatesCache`, `firstReadIsCacheMissSecondIsHit`)
-- `SeatReservationServiceConcurrencyTest` — 1 test
+Two test classes remain disabled after the authentication milestone:
 
-This is real technical debt. The correct fix is a test slice that:
+- `BookingControllerIntegrationTest.holdConfirmCancelLifecycle` — needs a
+  running hold-svc and payment-svc. The natural fix is an in-process gRPC
+  fake; ADR-0002 already documents why the concurrency invariant itself is
+  proven in hold-svc's Go tests (`go test -race`), so this Java test would
+  verify the wiring, not the correctness. Deferred until the fake exists.
 
-1. Uses Testcontainers for Postgres and Redis.
-2. Starts an in-process gRPC server implementing
-   `HoldServiceGrpc.HoldServiceBase` and
-   `PaymentServiceGrpc.PaymentServiceBase`, both backed by the same
-   Testcontainers Postgres.
-3. Sets `seatforge.events.publisher=noop` so the SNS publisher is a no-op.
-4. Registers a user via `POST /auth/register` and uses the returned JWT
-   for all subsequent calls.
+- `SeatReservationServiceConcurrencyTest.concurrentHolds_shouldOnlyAllowOneWinner`
+  — the Java mirror of hold-svc's concurrency test. The invariant is proven
+  in Go; re-enabling this test would verify Postgres row-locking, not the
+  application. Left disabled with a reference to the Go test.
 
-This is roughly half a day of work and is the natural next test-focused
-milestone. Until then, the end-to-end flow is verified manually with
-`curl` and `psql`.
+`BookingControllerIntegrationTest.holdWithInvalidRequestReturns400` was
+re-enabled once a JWT helper was added. Two `SeatAvailabilityCacheIntegrationTest`
+tests (`firstReadIsCacheMissSecondIsHit`, `holdInvalidatesCache`) were deleted
+when the seat-list cache was bypassed in favor of summary-only caching (see
+commit a46bf12).
 
 ## Alternatives considered
 
