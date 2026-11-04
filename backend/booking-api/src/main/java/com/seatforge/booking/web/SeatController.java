@@ -43,30 +43,17 @@ public class SeatController {
             throw new IllegalArgumentException("size must be between 1 and 200");
         }
 
-        // Cache is per-event but keyed on a specific page+size combination.
-        String cacheKey = "seatlist:event:" + eventId + ":p" + page + ":s" + size;
-
-        Optional<List<SeatResponse>> cached = cache.getByKey(cacheKey);
-        if (cached.isPresent()) {
-            cache.recordHit();
-            // XSS false positive: this controller returns application/json, not HTML.
-            // Input reaches the database and is later returned as JSON, which browsers
-            // do not execute. IntelliJ's XSS sink heuristic does not model content-type.
-            return ResponseEntity.ok()
-                    .header("X-Cache", "HIT")
-                    .body(cached.get());
-        }
-
-        cache.recordMiss();
-
+        // Seat-list cache is disabled: the previous per-(eventId,page,size) key
+        // was never evicted by SeatReservationService.invalidate(eventId), so
+        // holds served stale AVAILABLE seats for up to 60s. Re-enable with a
+        // key-aware invalidation strategy (track page keys per event in a set).
         List<SeatResponse> responses = loadFromDb(eventId, page, size);
         if (responses.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
 
-        cache.putByKey(cacheKey, responses);
         return ResponseEntity.ok()
-                .header("X-Cache", "MISS")
+                .header("X-Cache", "BYPASS")
                 .body(responses);
     }
 
