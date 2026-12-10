@@ -27,18 +27,18 @@ func NewServer(service *hold.Service, logger *slog.Logger) *Server {
 }
 
 func (s *Server) ReserveSeat(ctx context.Context, req *pb.ReserveSeatRequest) (*pb.ReserveSeatResponse, error) {
-    ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-    defer cancel()
-    resp, err := s.service.ReserveSeat(ctx, req)
-    if err != nil {
-        return nil, mapError(err)
-    }
-    return resp, nil
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := s.service.ReserveSeat(ctx, req)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return resp, nil
 }
 
 func (s *Server) ReleaseSeat(ctx context.Context, req *pb.ReleaseSeatRequest) (*pb.ReleaseSeatResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-    defer cancel()
+	defer cancel()
 	resp, err := s.service.ReleaseSeat(ctx, req)
 	if err != nil {
 		return nil, mapError(err)
@@ -48,6 +48,8 @@ func (s *Server) ReleaseSeat(ctx context.Context, req *pb.ReleaseSeatRequest) (*
 
 func mapError(err error) error {
 	switch {
+	case errors.Is(err, hold.ErrInvalidRequest):
+		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, hold.ErrSeatNotFound):
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, hold.ErrSeatAlreadyHeld),

@@ -58,7 +58,7 @@ class BookingInvariantsIntegrationTest {
         List<Result> results = race(CONTENDERS,
                 (c, i) -> insertHeld(c, seat, "user-" + i));
 
-        assertExactlyOneWinner(results, "uq_active_hold_per_seat");
+        assertExactlyOneWinner(results, "uq_active_booking_per_seat");
         assertThat(countByStatus(seat.seatId(), "HELD")).isEqualTo(1);
     }
 
@@ -75,8 +75,25 @@ class BookingInvariantsIntegrationTest {
         List<Result> results = race(CONTENDERS,
                 (c, i) -> confirmRow(c, bookingIds.get(i)));
 
-        assertExactlyOneWinner(results, "uq_confirmed_booking_per_seat");
+        assertExactlyOneWinner(results, "uq_active_booking_per_seat");
         assertThat(countByStatus(seat.seatId(), "CONFIRMED")).isEqualTo(1);
+    }
+
+    @Test
+    void heldAndConfirmed_sameSeat_cannotCoexist() throws Exception {
+        SeatRef seat = createSeat();
+        insertBooking(seat, "owner", "CONFIRMED");
+
+        SQLException thrown = null;
+        try {
+            insertBooking(seat, "someone-else", "HELD");
+        } catch (SQLException e) {
+            thrown = e;
+        }
+
+        assertThat((Throwable) thrown).as("a HELD booking must be rejected while one is CONFIRMED").isNotNull();
+        assertThat(thrown.getSQLState()).isEqualTo(UNIQUE_VIOLATION);
+        assertThat(thrown.getMessage()).contains("uq_active_booking_per_seat");
     }
 
     // ---- race harness ----------------------------------------------------

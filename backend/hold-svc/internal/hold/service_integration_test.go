@@ -232,16 +232,18 @@ func applyMigrations(t *testing.T, database *sql.DB) {
 }
 
 func splitStatements(script string) []string {
-	var statements []string
-	for _, chunk := range strings.Split(script, ";") {
-		var kept []string
-		for _, line := range strings.Split(chunk, "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "--") {
-				continue
-			}
-			kept = append(kept, line)
+	// Drop whole-line comments first so a ';' inside a comment cannot split a statement.
+	var lines []string
+	for _, line := range strings.Split(script, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
 		}
-		if stmt := strings.TrimSpace(strings.Join(kept, "\n")); stmt != "" {
+		lines = append(lines, line)
+	}
+
+	var statements []string
+	for _, chunk := range strings.Split(strings.Join(lines, "\n"), ";") {
+		if stmt := strings.TrimSpace(chunk); stmt != "" {
 			statements = append(statements, stmt)
 		}
 	}
