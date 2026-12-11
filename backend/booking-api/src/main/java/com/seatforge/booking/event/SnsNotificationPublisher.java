@@ -53,8 +53,12 @@ public class SnsNotificationPublisher implements NotificationPublisher {
             log.info("Published {} event {} to SNS (messageId={})",
                     event.eventType(), event.eventId(), response.messageId());
         } catch (Exception e) {
-            log.error("Failed to publish {} event {}: {}",
-                    event.eventType(), event.eventId(), e.getMessage(), e);
+            // One line at ERROR (the event is lost: there is no retry or outbox yet);
+            // the full stack trace is available at DEBUG.
+            log.error("Failed to publish {} event {} (event lost): {}: {}",
+                    event.eventType(), event.eventId(),
+                    e.getClass().getSimpleName(), e.getMessage());
+            log.debug("Publish failure details", e);
             // Do not rethrow. Booking state is already committed.
         }
     }
