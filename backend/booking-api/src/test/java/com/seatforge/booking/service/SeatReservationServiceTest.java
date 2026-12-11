@@ -17,7 +17,7 @@ import io.grpc.Status;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.springframework.security.access.AccessDeniedException;
+import com.seatforge.booking.event.BookingCancelledEvent;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -180,15 +180,123 @@ class SeatReservationServiceTest {
         verifyNoInteractions(paymentClient);
     }
 
+    // ---- ownership: someone else's booking looks like a missing one --------
+
     @Test
-    void confirm_someoneElsesBookingIsRejectedBeforeAnyPayment() {
+    void confirm_someoneElsesBooking_looksLikeItDoesNotExist() {
         Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
         when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
 
         assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, UUID.randomUUID()))
-                .isInstanceOf(AccessDeniedException.class);
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Booking not found: " + BOOKING_ID);
 
         verifyNoInteractions(paymentClient);
+    }
+
+    @Test
+    void findOwnedBooking_someoneElsesBooking_looksLikeItDoesNotExist() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
+
+        assertThatThrownBy(() -> service.findOwnedBooking(BOOKING_ID, UUID.randomUUID()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Booking not found: " + BOOKING_ID);
+    }
+
+    @Test
+    void cancel_someoneElsesBooking_looksLikeItDoesNotExist() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
+
+        assertThatThrownBy(() -> service.cancelBooking(BOOKING_ID, UUID.randomUUID()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Booking not found: " + BOOKING_ID);
+
+        verify(bookingRepository, never()).cancelIfHeld(any(), any());
+    }
+
+    // ---- cancel ------------------------------------------------------------
+
+    @Test
+    void cancel_heldBooking_updatesInvalidatesAndPublishes() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking cancelled = booking(BookingStatus.CANCELLED, null, null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(cancelled));
+        when(bookingRepository.cancelIfHeld(BOOKING_ID, USER_ID)).thenReturn(1);
+
+        Booking result = service.cancelBooking(BOOKING_ID, USER);
+
+        assertThat(result.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(cache).invalidate(7L);
+        verify(publisher).publish(any(BookingCancelledEvent.class));
+    }
+
+    @Test
+    void cancel_confirmedBooking_isRejectedBecauseRefundsAreNotSupported() {
+        Booking confirmed = booking(BookingStatus.CONFIRMED, null, AUTH_ID);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(confirmed));
+
+        assertThatThrownBy(() -> service.cancelBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("refunds are not supported");
+
+        verify(bookingRepository, never()).cancelIfHeld(any(), any());
+        verify(publisher, never()).publish(any());
+    }
+
+    @Test
+    void cancel_expiredBooking_isRejected() {
+        Booking expired = booking(BookingStatus.EXPIRED, null, null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(expired));
+
+        assertThatThrownBy(() -> service.cancelBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("EXPIRED");
+
+        verify(bookingRepository, never()).cancelIfHeld(any(), any());
+    }
+
+    @Test
+    void cancel_alreadyCancelled_isIdempotent() {
+        Booking cancelled = booking(BookingStatus.CANCELLED, null, null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(cancelled));
+
+        Booking result = service.cancelBooking(BOOKING_ID, USER);
+
+        assertThat(result.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(bookingRepository, never()).cancelIfHeld(any(), any());
+        verify(publisher, never()).publish(any());
+    }
+
+    @Test
+    void cancel_lostRaceToConfirm_isConflict() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking confirmed = booking(BookingStatus.CONFIRMED, null, AUTH_ID);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(confirmed));
+        when(bookingRepository.cancelIfHeld(BOOKING_ID, USER_ID)).thenReturn(0);
+
+        assertThatThrownBy(() -> service.cancelBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("refunds are not supported");
+
+        verify(publisher, never()).publish(any());
+    }
+
+    @Test
+    void cancel_lostRaceToDuplicateCancel_isIdempotent() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking cancelled = booking(BookingStatus.CANCELLED, null, null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(cancelled));
+        when(bookingRepository.cancelIfHeld(BOOKING_ID, USER_ID)).thenReturn(0);
+
+        Booking result = service.cancelBooking(BOOKING_ID, USER);
+
+        assertThat(result.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(publisher, never()).publish(any());
     }
 
     // ---- hold ------------------------------------------------------------

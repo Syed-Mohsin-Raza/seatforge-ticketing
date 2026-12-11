@@ -18,7 +18,6 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -30,6 +29,9 @@ import java.util.UUID;
 public class SeatReservationService {
 
     private static final Logger log = LoggerFactory.getLogger(SeatReservationService.class);
+
+    private static final String CONFIRMED_NOT_CANCELLABLE =
+            "Confirmed bookings cannot be cancelled yet because refunds are not supported";
 
     private final SeatRepository seatRepository;
     private final BookingRepository bookingRepository;
@@ -94,12 +96,7 @@ public class SeatReservationService {
      */
     public Booking confirmBooking(Long bookingId, UUID authenticatedUserId) {
         String userId = authenticatedUserId.toString();
-        Booking booking = bookingRepository.findByIdWithSeatAndEvent(bookingId)
-                .orElseThrow(() -> new IllegalArgumentException("Booking not found: " + bookingId));
-
-        if (!booking.getUserId().equals(userId)) {
-            throw new AccessDeniedException("Booking does not belong to authenticated user");
-        }
+        Booking booking = loadOwnedBooking(bookingId, authenticatedUserId);
 
         if (booking.getStatus() == BookingStatus.CONFIRMED) {
             log.info("Confirm idempotent hit for booking {}", bookingId);
@@ -151,42 +148,79 @@ public class SeatReservationService {
         return saved;
     }
 
+    /**
+     * Cancels a HELD booking with a single guarded UPDATE, so a cancel cannot race a confirm
+     * or an expiry. CONFIRMED bookings cannot be cancelled until refunds exist. Cancelling an
+     * already CANCELLED booking is idempotent.
+     */
     public Booking cancelBooking(Long bookingId, UUID authenticatedUserId) {
-        Booking booking = bookingRepository.findById(bookingId)
-                .orElseThrow(() -> new IllegalArgumentException("Booking not found: " + bookingId));
+        String userId = authenticatedUserId.toString();
+        Booking booking = loadOwnedBooking(bookingId, authenticatedUserId);
 
-        if (!booking.getUserId().equals(authenticatedUserId.toString())) {
-            throw new AccessDeniedException("Booking does not belong to authenticated user");
+        if (booking.getStatus() == BookingStatus.CANCELLED) {
+            log.info("Cancel idempotent hit for booking {}", bookingId);
+            return booking;
+        }
+        ensureCancellable(booking.getStatus());
+
+        int updated = bookingRepository.cancelIfHeld(bookingId, userId);
+        Booking current = bookingRepository.findByIdWithSeatAndEvent(bookingId)
+                .orElseThrow(() -> notFound(bookingId));
+
+        if (updated == 0) {
+            if (current.getStatus() == BookingStatus.CANCELLED) {
+                log.info("Concurrent cancel for booking {} already completed", bookingId);
+                return current;
+            }
+            ensureCancellable(current.getStatus());
+            throw new IllegalStateException("Booking could not be cancelled, please retry");
         }
 
-        booking.cancel();
-        Booking saved = bookingRepository.save(booking);
-        Long eventId = saved.getEvent().getId();
+        Long eventId = current.getEvent().getId();
         cache.invalidate(eventId);
         cache.invalidateSummary(eventId);
         notificationPublisher.publish(new BookingCancelledEvent(
                 UUID.randomUUID(),
                 Instant.now(),
-                saved.getId(),
-                saved.getSeat().getId(),
-                saved.getEvent().getId(),
-                saved.getUserId()));
-        return saved;
+                current.getId(),
+                current.getSeat().getId(),
+                current.getEvent().getId(),
+                current.getUserId()));
+        return current;
     }
 
     @Transactional(readOnly = true)
     public Booking findOwnedBooking(Long bookingId, UUID authenticatedUserId) {
+        return loadOwnedBooking(bookingId, authenticatedUserId);
+    }
+
+    // ---- helpers ----------------------------------------------------------
+
+    /**
+     * Loads a booking the caller owns. Someone else's booking is reported exactly like a
+     * missing one, so booking IDs cannot be probed for existence.
+     */
+    private Booking loadOwnedBooking(Long bookingId, UUID authenticatedUserId) {
         Booking booking = bookingRepository.findByIdWithSeatAndEvent(bookingId)
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Booking not found: " + bookingId));
+                .orElseThrow(() -> notFound(bookingId));
         if (!booking.getUserId().equals(authenticatedUserId.toString())) {
-            throw new org.springframework.security.access.AccessDeniedException(
-                    "Booking does not belong to authenticated user");
+            throw notFound(bookingId);
         }
         return booking;
     }
 
-    // ---- failure handling -------------------------------------------------
+    private static IllegalArgumentException notFound(Long bookingId) {
+        return new IllegalArgumentException("Booking not found: " + bookingId);
+    }
+
+    private static void ensureCancellable(BookingStatus status) {
+        if (status == BookingStatus.CONFIRMED) {
+            throw new IllegalStateException(CONFIRMED_NOT_CANCELLABLE);
+        }
+        if (status != BookingStatus.HELD) {
+            throw new IllegalStateException("Booking cannot be cancelled from status: " + status);
+        }
+    }
 
     private AuthorizeResponse authorizePayment(long bookingId, String userId,
                                                long amountCents, String idempotencyKey) {
@@ -209,7 +243,7 @@ public class SeatReservationService {
 
     private Booking resolveLostConfirmRace(Long bookingId, String userId, String authorizationId) {
         Booking current = bookingRepository.findByIdWithSeatAndEvent(bookingId)
-                .orElseThrow(() -> new IllegalArgumentException("Booking not found: " + bookingId));
+                .orElseThrow(() -> notFound(bookingId));
 
         boolean confirmedByThisAuthorization =
                 current.getStatus() == BookingStatus.CONFIRMED
