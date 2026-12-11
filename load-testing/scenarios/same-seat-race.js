@@ -2,6 +2,8 @@ import http from "k6/http";
 import { fail } from "k6";
 import { Counter } from "k6/metrics";
 
+http.setResponseCallback(http.expectedStatuses(200, 201, 409));
+
 // Every VU is a different user racing every VU for the same seats, in the same order.
 // For S seats the only correct outcome is exactly S created holds and S*(USERS-1) conflicts.
 //
