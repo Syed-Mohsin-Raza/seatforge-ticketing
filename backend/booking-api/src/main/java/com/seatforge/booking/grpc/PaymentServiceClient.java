@@ -5,6 +5,8 @@ import com.seatforge.payment.v1.AuthorizeResponse;
 import com.seatforge.payment.v1.CaptureRequest;
 import com.seatforge.payment.v1.CaptureResponse;
 import com.seatforge.payment.v1.PaymentServiceGrpc;
+import com.seatforge.payment.v1.VoidRequest;
+import com.seatforge.payment.v1.VoidResponse;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import jakarta.annotation.PreDestroy;
@@ -47,6 +49,13 @@ public class PaymentServiceClient {
     public CaptureResponse capture(String authorizationId) {
         return stub.withDeadlineAfter(5, TimeUnit.SECONDS)
                 .capture(CaptureRequest.newBuilder()
+                        .setAuthorizationId(authorizationId)
+                        .build());
+    }
+
+    public VoidResponse voidAuthorization(String authorizationId) {
+        return stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+                .void_(VoidRequest.newBuilder()
                         .setAuthorizationId(authorizationId)
                         .build());
     }

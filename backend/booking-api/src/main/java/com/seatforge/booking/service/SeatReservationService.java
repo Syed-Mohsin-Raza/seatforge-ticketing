@@ -2,7 +2,6 @@ package com.seatforge.booking.service;
 
 import com.seatforge.booking.domain.Booking;
 import com.seatforge.booking.domain.BookingStatus;
-import com.seatforge.booking.domain.Seat;
 import com.seatforge.booking.event.BookingCancelledEvent;
 import com.seatforge.booking.event.BookingConfirmedEvent;
 import com.seatforge.booking.event.BookingHeldEvent;
@@ -11,9 +10,12 @@ import com.seatforge.booking.grpc.HoldServiceClient;
 import com.seatforge.booking.grpc.PaymentServiceClient;
 import com.seatforge.booking.repository.BookingRepository;
 import com.seatforge.booking.repository.SeatRepository;
+import com.seatforge.booking.service.exceptions.DependencyUnavailableException;
 import com.seatforge.booking.service.exceptions.PaymentRequiredException;
 import com.seatforge.hold.v1.ReserveSeatResponse;
 import com.seatforge.payment.v1.AuthorizeResponse;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.access.AccessDeniedException;
@@ -51,20 +53,11 @@ public class SeatReservationService {
     }
 
     public Booking holdSeat(Long seatId, String userId, Duration holdDuration) {
-        Seat seat = seatRepository.findById(seatId)
-                .orElseThrow(() -> new IllegalArgumentException("Seat not found: " + seatId));
-
         ReserveSeatResponse grpcResp;
         try {
             grpcResp = holdServiceClient.reserveSeat(seatId, userId, holdDuration);
-        } catch (io.grpc.StatusRuntimeException e) {
-            if (e.getStatus().getCode() == io.grpc.Status.Code.ALREADY_EXISTS) {
-                throw new IllegalStateException("Seat already held or confirmed: " + seatId);
-            }
-            if (e.getStatus().getCode() == io.grpc.Status.Code.NOT_FOUND) {
-                throw new IllegalArgumentException("Seat not found: " + seatId);
-            }
-            throw new IllegalStateException("Hold service error: " + e.getStatus(), e);
+        } catch (StatusRuntimeException e) {
+            throw mapHoldFailure(seatId, e);
         }
 
         Booking saved = bookingRepository.findById(grpcResp.getBookingId())
@@ -87,25 +80,24 @@ public class SeatReservationService {
     /**
      * Confirms a held booking.
      * Flow:
-     *   1. Validate the booking is HELD and not expired.
-     *   2. Authorize payment via payment-svc.
-     *   3. Transition booking to CONFIRMED and store the authorization ID.
-     *   4. Capture payment (best-effort).
-     *   5. Invalidate caches.
-     * The gRPC calls happen outside a Java transaction so a Hikari
-     * connection is not held across the network round-trip. The
-     * booking state transition at step 3 uses a short-lived transaction
-     * via the repository's save.
-     * Idempotency:
-     *   - If already CONFIRMED, return immediately (no double-charge).
-     *   - The idempotency key sent to payment-svc is deterministic
-     *     ("booking-{id}-auth"), so retries hit the same authorization.
+     *   1. Fast-fail checks: ownership, status, and an expiry pre-check (avoids charging
+     *      for a hold that is clearly dead).
+     *   2. Authorize payment via payment-svc (outside any DB transaction).
+     *   3. Atomic transition: a single guarded UPDATE moves HELD to CONFIRMED only if the
+     *      hold is still live according to the database clock. Its row count decides the outcome.
+     *   4. If the guard failed after payment was authorized, either a duplicate confirm
+     *      already won (return its result, do NOT void: both calls share one authorization),
+     *      or the booking is dead, so the authorization is voided best-effort.
+     *   5. Capture payment (best-effort), invalidate caches, publish the event.
+     * Idempotency: an already CONFIRMED booking is returned as is, and the payment
+     * idempotency key is deterministic ("booking-{id}-auth").
      */
     public Booking confirmBooking(Long bookingId, UUID authenticatedUserId) {
+        String userId = authenticatedUserId.toString();
         Booking booking = bookingRepository.findByIdWithSeatAndEvent(bookingId)
                 .orElseThrow(() -> new IllegalArgumentException("Booking not found: " + bookingId));
 
-        if (!booking.getUserId().equals(authenticatedUserId.toString())) {
+        if (!booking.getUserId().equals(userId)) {
             throw new AccessDeniedException("Booking does not belong to authenticated user");
         }
 
@@ -125,27 +117,18 @@ public class SeatReservationService {
         }
 
         long amountCents = booking.getSeat().getPriceCents();
-        String idempotencyKey = "booking-" + bookingId + "-auth";
+        AuthorizeResponse auth = authorizePayment(
+                bookingId, userId, amountCents, "booking-" + bookingId + "-auth");
 
-        AuthorizeResponse auth;
-        try {
-            auth = paymentServiceClient.authorize(
-                    bookingId, booking.getUserId(), amountCents, idempotencyKey);
-        } catch (io.grpc.StatusRuntimeException e) {
-            log.warn("Authorize failed for booking {}: {}",
-                    bookingId, e.getStatus().getDescription());
-            throw new PaymentRequiredException(
-                    "Payment authorization failed: " + e.getStatus().getDescription(), e);
-        } catch (Exception e) {
-            log.error("Authorize call threw unexpected exception for booking {}: {}",
-                    bookingId, e.getMessage(), e);
-            throw new PaymentRequiredException(
-                    "Payment authorization failed: " + e.getMessage(), e);
+        int updated = bookingRepository.confirmIfStillHeld(
+                bookingId, userId, auth.getAuthorizationId());
+        if (updated == 0) {
+            return resolveLostConfirmRace(bookingId, userId, auth.getAuthorizationId());
         }
 
-        booking.confirm();
-        booking.setPaymentAuthorizationId(auth.getAuthorizationId());
-        Booking saved = bookingRepository.save(booking);
+        Booking saved = bookingRepository.findByIdWithSeatAndEvent(bookingId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Booking disappeared after confirm: " + bookingId));
 
         try {
             paymentServiceClient.capture(auth.getAuthorizationId());
@@ -201,5 +184,78 @@ public class SeatReservationService {
                     "Booking does not belong to authenticated user");
         }
         return booking;
+    }
+
+    // ---- failure handling -------------------------------------------------
+
+    private AuthorizeResponse authorizePayment(long bookingId, String userId,
+                                               long amountCents, String idempotencyKey) {
+        try {
+            return paymentServiceClient.authorize(bookingId, userId, amountCents, idempotencyKey);
+        } catch (StatusRuntimeException e) {
+            Status.Code code = e.getStatus().getCode();
+            log.warn("Authorize failed for booking {}: {} {}",
+                    bookingId, code, e.getStatus().getDescription());
+            throw switch (code) {
+                case FAILED_PRECONDITION ->
+                        new PaymentRequiredException("Payment authorization was declined", e);
+                case UNAVAILABLE, DEADLINE_EXCEEDED ->
+                        new DependencyUnavailableException(
+                                "Payment service is unavailable; retry the confirmation", e);
+                default -> new RuntimeException("Unexpected payment service error", e);
+            };
+        }
+    }
+
+    private Booking resolveLostConfirmRace(Long bookingId, String userId, String authorizationId) {
+        Booking current = bookingRepository.findByIdWithSeatAndEvent(bookingId)
+                .orElseThrow(() -> new IllegalArgumentException("Booking not found: " + bookingId));
+
+        boolean confirmedByThisAuthorization =
+                current.getStatus() == BookingStatus.CONFIRMED
+                        && current.getUserId().equals(userId)
+                        && authorizationId.equals(current.getPaymentAuthorizationId());
+        if (confirmedByThisAuthorization) {
+            // A concurrent duplicate confirm won. Both calls share one authorization,
+            // so it must NOT be voided here.
+            log.info("Concurrent confirm for booking {} already completed", bookingId);
+            return current;
+        }
+
+        voidAuthorizationBestEffort(bookingId, authorizationId);
+        throw new IllegalStateException(current.getStatus() == BookingStatus.HELD
+                ? "Hold has expired"
+                : "Booking can no longer be confirmed, current status: " + current.getStatus());
+    }
+
+    private void voidAuthorizationBestEffort(Long bookingId, String authorizationId) {
+        try {
+            paymentServiceClient.voidAuthorization(authorizationId);
+            log.info("Voided authorization {} for booking {}", authorizationId, bookingId);
+        } catch (Exception e) {
+            log.error("Could not void authorization {} for booking {}; "
+                            + "a reconciliation job must release it: {}",
+                    authorizationId, bookingId, e.getMessage(), e);
+        }
+    }
+
+    private RuntimeException mapHoldFailure(Long seatId, StatusRuntimeException e) {
+        Status.Code code = e.getStatus().getCode();
+        return switch (code) {
+            case ALREADY_EXISTS ->
+                    new IllegalStateException("Seat already held or confirmed: " + seatId);
+            case NOT_FOUND ->
+                    new IllegalArgumentException("Seat not found: " + seatId);
+            case UNAVAILABLE, DEADLINE_EXCEEDED -> {
+                log.warn("Hold service unavailable for seat {}: {}", seatId, code);
+                yield new DependencyUnavailableException(
+                        "Hold service is unavailable; retry shortly", e);
+            }
+            default -> {
+                log.error("Unexpected hold service error for seat {}: {} {}",
+                        seatId, code, e.getStatus().getDescription());
+                yield new RuntimeException("Unexpected hold service error", e);
+            }
+        };
     }
 }

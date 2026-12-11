@@ -1,0 +1,258 @@
+package com.seatforge.booking.service;
+
+import com.seatforge.booking.domain.Booking;
+import com.seatforge.booking.domain.BookingStatus;
+import com.seatforge.booking.domain.Event;
+import com.seatforge.booking.domain.Seat;
+import com.seatforge.booking.event.BookingConfirmedEvent;
+import com.seatforge.booking.event.NotificationPublisher;
+import com.seatforge.booking.grpc.HoldServiceClient;
+import com.seatforge.booking.grpc.PaymentServiceClient;
+import com.seatforge.booking.repository.BookingRepository;
+import com.seatforge.booking.repository.SeatRepository;
+import com.seatforge.booking.service.exceptions.DependencyUnavailableException;
+import com.seatforge.booking.service.exceptions.PaymentRequiredException;
+import com.seatforge.payment.v1.AuthorizeResponse;
+import io.grpc.Status;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.security.access.AccessDeniedException;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class SeatReservationServiceTest {
+
+    private static final UUID USER = UUID.randomUUID();
+    private static final String USER_ID = USER.toString();
+    private static final long BOOKING_ID = 42L;
+    private static final long SEAT_ID = 11L;
+    private static final String AUTH_ID = "auth_1";
+
+    private final BookingRepository bookingRepository = mock(BookingRepository.class);
+    private final SeatAvailabilityCache cache = mock(SeatAvailabilityCache.class);
+    private final HoldServiceClient holdClient = mock(HoldServiceClient.class);
+    private final PaymentServiceClient paymentClient = mock(PaymentServiceClient.class);
+    private final NotificationPublisher publisher = mock(NotificationPublisher.class);
+
+    private final SeatReservationService service = new SeatReservationService(
+            mock(SeatRepository.class), bookingRepository, cache, holdClient, paymentClient, publisher);
+
+    // ---- confirm ---------------------------------------------------------
+
+    @Test
+    void confirm_success_capturesInvalidatesAndPublishes() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking confirmed = booking(BookingStatus.CONFIRMED, null, AUTH_ID);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(confirmed));
+        when(paymentClient.authorize(BOOKING_ID, USER_ID, 5000L, "booking-42-auth"))
+                .thenReturn(authorization());
+        when(bookingRepository.confirmIfStillHeld(BOOKING_ID, USER_ID, AUTH_ID)).thenReturn(1);
+
+        Booking result = service.confirmBooking(BOOKING_ID, USER);
+
+        assertThat(result.getStatus()).isEqualTo(BookingStatus.CONFIRMED);
+        verify(paymentClient).capture(AUTH_ID);
+        verify(cache).invalidate(7L);
+        verify(publisher).publish(any(BookingConfirmedEvent.class));
+        verify(paymentClient, never()).voidAuthorization(anyString());
+    }
+
+    @Test
+    void confirm_lostRaceToDuplicateConfirm_returnsWinnerAndDoesNotVoid() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking alreadyConfirmed = booking(BookingStatus.CONFIRMED, null, AUTH_ID);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(alreadyConfirmed));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenReturn(authorization());
+        when(bookingRepository.confirmIfStillHeld(BOOKING_ID, USER_ID, AUTH_ID)).thenReturn(0);
+
+        Booking result = service.confirmBooking(BOOKING_ID, USER);
+
+        assertThat(result.getStatus()).isEqualTo(BookingStatus.CONFIRMED);
+        verify(paymentClient, never()).voidAuthorization(anyString());
+        verify(paymentClient, never()).capture(anyString());
+        verify(publisher, never()).publish(any());
+    }
+
+    @Test
+    void confirm_lostRaceBecauseHoldDied_voidsAuthorizationAndReportsConflict() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking expired = booking(BookingStatus.EXPIRED, null, null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(expired));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenReturn(authorization());
+        when(bookingRepository.confirmIfStillHeld(BOOKING_ID, USER_ID, AUTH_ID)).thenReturn(0);
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("EXPIRED");
+
+        verify(paymentClient).voidAuthorization(AUTH_ID);
+        verify(paymentClient, never()).capture(anyString());
+        verify(publisher, never()).publish(any());
+    }
+
+    @Test
+    void confirm_whenVoidItselfFails_stillReportsTheConflict() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking cancelled = booking(BookingStatus.CANCELLED, null, null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(cancelled));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenReturn(authorization());
+        when(bookingRepository.confirmIfStillHeld(BOOKING_ID, USER_ID, AUTH_ID)).thenReturn(0);
+        when(paymentClient.voidAuthorization(AUTH_ID))
+                .thenThrow(Status.UNAVAILABLE.asRuntimeException());
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("CANCELLED");
+    }
+
+    @Test
+    void confirm_paymentDeclined_isPaymentRequiredAndNeverTouchesTheBooking() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenThrow(Status.FAILED_PRECONDITION.withDescription("declined").asRuntimeException());
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(PaymentRequiredException.class);
+
+        verify(bookingRepository, never()).confirmIfStillHeld(any(), any(), any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Status.Code.class, names = {"UNAVAILABLE", "DEADLINE_EXCEEDED"})
+    void confirm_paymentOutage_isDependencyUnavailable(Status.Code code) {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenThrow(code.toStatus().asRuntimeException());
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(DependencyUnavailableException.class);
+
+        verify(bookingRepository, never()).confirmIfStillHeld(any(), any(), any());
+    }
+
+    @Test
+    void confirm_unexpectedPaymentError_isNeitherDeclineNorOutage() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenThrow(Status.INTERNAL.withDescription("boom").asRuntimeException());
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(RuntimeException.class)
+                .isNotInstanceOf(PaymentRequiredException.class)
+                .isNotInstanceOf(DependencyUnavailableException.class)
+                .hasMessage("Unexpected payment service error");
+    }
+
+    @Test
+    void confirm_expiredHoldIsRejectedBeforeAnyPayment() {
+        Booking expired = booking(BookingStatus.HELD, Instant.now().minusSeconds(1), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(expired));
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Hold has expired");
+
+        verifyNoInteractions(paymentClient);
+    }
+
+    @Test
+    void confirm_someoneElsesBookingIsRejectedBeforeAnyPayment() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, UUID.randomUUID()))
+                .isInstanceOf(AccessDeniedException.class);
+
+        verifyNoInteractions(paymentClient);
+    }
+
+    // ---- hold ------------------------------------------------------------
+
+    @Test
+    void hold_alreadyExists_isConflict() {
+        when(holdClient.reserveSeat(anyLong(), anyString(), any(Duration.class)))
+                .thenThrow(Status.ALREADY_EXISTS.asRuntimeException());
+
+        assertThatThrownBy(() -> service.holdSeat(SEAT_ID, USER_ID, Duration.ofMinutes(10)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("already held");
+    }
+
+    @Test
+    void hold_notFound_isNotFound() {
+        when(holdClient.reserveSeat(anyLong(), anyString(), any(Duration.class)))
+                .thenThrow(Status.NOT_FOUND.asRuntimeException());
+
+        assertThatThrownBy(() -> service.holdSeat(SEAT_ID, USER_ID, Duration.ofMinutes(10)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Status.Code.class, names = {"UNAVAILABLE", "DEADLINE_EXCEEDED"})
+    void hold_outage_isDependencyUnavailable(Status.Code code) {
+        when(holdClient.reserveSeat(anyLong(), anyString(), any(Duration.class)))
+                .thenThrow(code.toStatus().asRuntimeException());
+
+        assertThatThrownBy(() -> service.holdSeat(SEAT_ID, USER_ID, Duration.ofMinutes(10)))
+                .isInstanceOf(DependencyUnavailableException.class);
+    }
+
+    @Test
+    void hold_unexpectedError_doesNotMasqueradeAsConflict() {
+        when(holdClient.reserveSeat(anyLong(), anyString(), any(Duration.class)))
+                .thenThrow(Status.INVALID_ARGUMENT.asRuntimeException());
+
+        assertThatThrownBy(() -> service.holdSeat(SEAT_ID, USER_ID, Duration.ofMinutes(10)))
+                .isInstanceOf(RuntimeException.class)
+                .isNotInstanceOf(IllegalStateException.class)
+                .isNotInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Unexpected hold service error");
+    }
+
+    // ---- fixtures --------------------------------------------------------
+
+    private Booking booking(BookingStatus status, Instant holdExpiresAt, String authorizationId) {
+        Event event = Event.create("Concert", "Arena", Instant.now().plus(Duration.ofDays(30)));
+        event.setId(7L);
+        Seat seat = Seat.create(event, "A", "1", 1, 5000);
+        seat.setId(SEAT_ID);
+
+        Booking booking = Booking.hold(event, seat, USER_ID, holdExpiresAt);
+        booking.setId(BOOKING_ID);
+        booking.setStatus(status);
+        booking.setPaymentAuthorizationId(authorizationId);
+        return booking;
+    }
+
+    private AuthorizeResponse authorization() {
+        return AuthorizeResponse.newBuilder()
+                .setAuthorizationId(AUTH_ID)
+                .setStatus("AUTHORIZED")
+                .build();
+    }
+}

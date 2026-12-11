@@ -2,9 +2,11 @@ package com.seatforge.booking.repository;
 
 import com.seatforge.booking.domain.Booking;
 import com.seatforge.booking.domain.BookingStatus;
-import org.springframework.data.repository.query.Param;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
@@ -29,4 +31,29 @@ public interface BookingRepository extends JpaRepository<Booking, Long> {
 
     @Query("SELECT b FROM Booking b JOIN FETCH b.seat JOIN FETCH b.event WHERE b.id = :id")
     Optional<Booking> findByIdWithSeatAndEvent(@Param("id") Long id);
+
+    /**
+     * Atomically moves a booking from HELD to CONFIRMED, but only if it still belongs to
+     * the user and its hold has not expired according to the DATABASE clock.
+     *
+     * @return 1 if the booking was confirmed, 0 if the guard failed (expired, cancelled,
+     *         already confirmed, or someone else's)
+     */
+    @Transactional
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+            UPDATE bookings
+               SET status = 'CONFIRMED',
+                   hold_expires_at = NULL,
+                   payment_authorization_id = :authorizationId,
+                   version = version + 1,
+                   updated_at = clock_timestamp()
+             WHERE id = :id
+               AND user_id = :userId
+               AND status = 'HELD'
+               AND hold_expires_at > clock_timestamp()
+            """, nativeQuery = true)
+    int confirmIfStillHeld(@Param("id") Long id,
+                           @Param("userId") String userId,
+                           @Param("authorizationId") String authorizationId);
 }
