@@ -6,9 +6,10 @@ services:
     environment:
       POSTGRES_DB: seatforge
       POSTGRES_USER: seatforge
-      POSTGRES_PASSWORD: seatforge
+      # Dev-only default. Applies when the data volume is first created.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-seatforge}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
@@ -21,7 +22,7 @@ services:
     image: redis:7-alpine
     container_name: seatforge-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -32,7 +33,7 @@ services:
     image: localstack/localstack:3.8
     container_name: seatforge-localstack
     ports:
-      - "4566:4566"
+      - "127.0.0.1:4566:4566"
     environment:
       SERVICES: sns,sqs
       DEBUG: 0
@@ -47,17 +48,16 @@ services:
       timeout: 5s
       retries: 20
 
-
   hold-svc:
     build:
       context: ./backend/hold-svc
       dockerfile: Dockerfile
     container_name: seatforge-hold-svc
     environment:
-      DATABASE_URL: postgres://seatforge:seatforge@postgres:5432/seatforge?sslmode=disable
+      DATABASE_URL: postgres://seatforge:${POSTGRES_PASSWORD:-seatforge}@postgres:5432/seatforge?sslmode=disable
       GRPC_PORT: 9090
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     depends_on:
       postgres:
         condition: service_healthy

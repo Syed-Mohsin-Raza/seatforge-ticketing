@@ -17,7 +17,6 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/seatforge
     username: seatforge
-    password: seatforge
   data:
     redis:
       host: localhost

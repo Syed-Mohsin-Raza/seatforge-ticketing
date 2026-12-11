@@ -11,9 +11,7 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import javax.crypto.SecretKey;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
 
 @Configuration
 public class JwtConfig {
@@ -26,43 +24,42 @@ public class JwtConfig {
      */
     private static final int MIN_KEY_BYTES = 32;
 
+    private static final String GENERATE_HINT = "Generate one with: openssl rand -base64 48";
+
     @Bean
     public SecretKey jwtSigningKey(
             @Value("${seatforge.jwt.secret}") String secret) {
 
         if (secret == null || secret.isBlank()) {
             throw new IllegalStateException(
-                    "seatforge.jwt.secret is not set. "
-                            + "Set SEATFORGE_JWT_SECRET to a random value of at least 32 bytes.");
+                    "seatforge.jwt.secret is not set. Set SEATFORGE_JWT_SECRET to a "
+                            + "Base64-encoded random value of at least 32 bytes. " + GENERATE_HINT);
         }
 
         // The dev fallback is intentionally invalid so production cannot run on it.
         if (secret.equals("dev-secret-change-me")) {
             throw new IllegalStateException(
                     "The default JWT secret 'dev-secret-change-me' is not allowed. "
-                            + "Set SEATFORGE_JWT_SECRET to a random value of at least 32 bytes. "
-                            + "Generate one with: openssl rand -base64 48");
+                            + "Set SEATFORGE_JWT_SECRET to a Base64-encoded random value of at least 32 bytes. "
+                            + GENERATE_HINT);
         }
 
-        // Interpret the secret as a Base64-encoded byte array, which is the
-        // conventional way to store a random HMAC key as a string.
-        // If the string is not valid Base64, fall back to raw UTF-8 bytes
-        // and hash them to 32 bytes. This is defensive: a well-configured
-        // deployment always provides a Base64-encoded random key.
+        // Strict standard-alphabet Base64. JJWT's own decoder silently skips illegal
+        // characters, which would let a passphrase with spaces or punctuation decode into
+        // "valid" key bytes, so it is deliberately not used here.
         byte[] keyBytes;
         try {
-            keyBytes = io.jsonwebtoken.io.Decoders.BASE64.decode(secret);
-        } catch (Exception e) {
-            log.warn("JWT secret is not valid Base64; deriving a 32-byte key via SHA-256. "
-                    + "Generate a proper Base64 key with: openssl rand -base64 48");
-            keyBytes = deriveKey(secret);
+            keyBytes = Base64.getDecoder().decode(secret);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException(
+                    "seatforge.jwt.secret must be Base64-encoded random bytes "
+                            + "(standard alphabet, no spaces or line breaks). " + GENERATE_HINT, e);
         }
 
         if (keyBytes.length < MIN_KEY_BYTES) {
             throw new IllegalStateException(String.format(
-                    "JWT secret is too short: %d bytes. HS256 requires at least %d bytes. "
-                            + "Generate a valid secret with: openssl rand -base64 48",
-                    keyBytes.length, MIN_KEY_BYTES));
+                    "JWT secret is too short: %d bytes. HS256 requires at least %d bytes. %s",
+                    keyBytes.length, MIN_KEY_BYTES, GENERATE_HINT));
         }
 
         try {
@@ -74,17 +71,9 @@ public class JwtConfig {
                     "JWT secret is rejected by JJWT: " + e.getMessage(), e);
         }
     }
+
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();
-    }
-
-    private byte[] deriveKey(String secret) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return digest.digest(secret.getBytes(StandardCharsets.UTF_8));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 not available", e);
-        }
     }
 }

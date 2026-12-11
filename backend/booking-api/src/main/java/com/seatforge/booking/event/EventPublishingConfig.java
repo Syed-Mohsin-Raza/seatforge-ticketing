@@ -1,5 +1,7 @@
 package com.seatforge.booking.event;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -13,6 +15,8 @@ import java.util.List;
  */
 @Configuration
 public class EventPublishingConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(EventPublishingConfig.class);
 
     @Bean
     @Primary
@@ -28,6 +32,8 @@ public class EventPublishingConfig {
                         "No NotificationPublisher implementation is active; "
                                 + "check seatforge.events.publisher (sns or noop)"));
 
+        log.info("Event publisher: {} (async, {} threads, queue capacity {})",
+                delegate.getClass().getSimpleName(), threads, queueCapacity);
         return new AsyncNotificationPublisher(delegate, threads, queueCapacity);
     }
 }

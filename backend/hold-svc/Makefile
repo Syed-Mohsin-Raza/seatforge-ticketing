@@ -1,4 +1,4 @@
-.PHONY: proto build test run tidy clean
+.PHONY: proto build test run tidy clean test-integration
 
 PROTO_DIR := proto
 PB_DIR := internal/pb
@@ -30,3 +30,5 @@ clean:
 
 race:
 	go test -race ./...
+test-integration: proto
+	DATABASE_URL="$${DATABASE_URL:?set DATABASE_URL to the compose postgres}" go test -race -count=1 -tags integration -run TestIntegration ./internal/hold/

@@ -51,3 +51,11 @@ backend/hold-svc/bin/
 backend/hold-svc/internal/pb/
 backend/payment-svc/target/
 backend/notification-svc/bin/
+
+# Terraform (state can contain secrets)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
