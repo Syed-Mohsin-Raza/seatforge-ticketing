@@ -206,3 +206,10 @@ authorizations that could not be voided is still outstanding.
 CONFIRMED bookings cannot be cancelled until a refund path exists (payment-svc supports
 Void for AUTHORIZED payments only); the API answers 409. The expiry sweeper expires each
 booking with its own guarded UPDATE using the database clock.
+
+**Added 2026-12-13 (post-ADR):** a reconciliation job in payment-svc now runs every minute. It looks at
+AUTHORIZED payments older than a grace period (default 5 minutes) and reads the booking state read-only from
+the shared database (behind a BookingStateReader interface). A booking CONFIRMED with this authorization gets
+the missed capture; an EXPIRED, CANCELLED or hold-over booking gets the authorization voided. Ambiguous cases
+(missing booking, different authorization, unknown status) are only logged. CAPTURE_FAILED payments are
+counted and logged, not retried. A single instance is assumed.

@@ -138,8 +138,8 @@ Planned: payment reconciliation job, transactional outbox for events, OpenTeleme
 ## Known limitations
 
 - **No refunds.** Cancelling a `CONFIRMED` booking is rejected (409) until payment-svc can refund.
-- **Authorizations can be orphaned.** A void is best-effort; without a reconciliation job (ADR-0003 follow-up)
-  a crash between authorize and confirm leaves an authorization behind.
+- **Reconciliation covers the common cases only.** A job voids or captures stale authorizations (ADR-0003), but
+  `CAPTURE_FAILED` payments and ambiguous cases need manual attention, and it assumes one payment-svc instance.
 - **Events are best-effort.** They are published asynchronously after commit with a bounded queue and no outbox,
   so they can be lost (ADR-0004).
 - **Service-to-service gRPC is plaintext and unauthenticated**, and service addresses are static.

@@ -40,6 +40,7 @@ SNS; SQS delivers it to notification-svc. Failures are logged and dropped.
 | Two confirms race | One transitions the row; the other returns the same booking and does not void |
 | SNS/SQS down | Request unaffected; events lost with a log line |
 | Redis down | Reads fall back to PostgreSQL; correctness is unaffected |
+| booking-api dies between authorize and confirm | payment-svc's reconciliation job voids or captures the authorization after the grace period |
 
 ## Authentication
 
