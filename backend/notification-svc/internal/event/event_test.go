@@ -19,11 +19,11 @@ func TestParseEnvelope(t *testing.T) {
 }
 
 func TestParseEnvelopeMissingEventId(t *testing.T) {
-    body := `{"eventType":"BOOKING_HELD"}`
-    _, err := ParseEnvelope(body)
-    if err == nil {
-        t.Fatal("expected error for missing eventId")
-    }
+	body := `{"eventType":"BOOKING_HELD"}`
+	_, err := ParseEnvelope(body)
+	if err == nil {
+		t.Fatal("expected error for missing eventId")
+	}
 }
 
 func TestParseBookingHeld(t *testing.T) {
