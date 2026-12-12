@@ -1,188 +1,148 @@
 # SeatForge
 
-A distributed ticketing system that guarantees a seat is never booked twice, built as a polyglot reference implementation with Java, Go, PostgreSQL, and Redis.
+A ticketing system built around one guarantee: **a seat can never be sold twice**. It is a polyglot
+reference implementation (Java, Go, PostgreSQL, Redis, Next.js) with the correctness argument, the tests
+that back it and the known gaps written down.
 
-## Overview
+## How the guarantee is enforced
 
-SeatForge sells seats for events. A user can place a hold on a seat, confirm the booking, or cancel it. Correctness is enforced at the database layer, so the guarantee that a seat has at most one confirmed booking holds regardless of how many clients compete for it.
+PostgreSQL is the source of truth. Redis is only a read cache and is never relied on for correctness.
 
-The project demonstrates:
+| Layer | Mechanism | Evidence |
+|---|---|---|
+| Schema | One partial unique index: at most one active (`HELD` or `CONFIRMED`) booking per seat (`V104`) | `BookingInvariantsIntegrationTest` (concurrent writes against real PostgreSQL) |
+| Hold | hold-svc takes `SELECT ... FOR UPDATE` on the seat row, expires stale holds with the database clock, and returns the caller's own live hold on retry | Go integration tests, 50 goroutines on one seat, `-race` |
+| Transitions | Confirm, cancel and expire are single guarded `UPDATE` statements decided by row count, using the database clock | `BookingGuardedUpdatesIntegrationTest`, including confirm-vs-cancel races |
+| Payment | Deterministic idempotency key; authorization is voided if confirm loses a race; duplicate confirms share one authorization | `SeatReservationServiceTest` |
+| End to end | 100 users race for the same 20 seats through HTTP, booking-api, hold-svc and PostgreSQL | `same-seat-race.js`: 20 holds, 1980 conflicts, 0 invariant violations (local run, 2026-12-11) |
 
-- Double-booking prevention using row-level locks and partial unique indexes
-- Cross-language service boundaries over gRPC
-- A cache that improves read performance without ever being relied on for correctness
+`load-testing/scripts/verify-invariants.sql` checks the invariants against any database and returns zero
+rows when they hold.
 
 ## Architecture
 
 ```text
-                    ┌─────────────────────────┐
-                    │         Client          │
-                    └────────────┬────────────┘
-                                 │ HTTP / REST
-                                 ▼
-                    ┌─────────────────────────┐
-                    │  booking-api            │
-                    │  Java 25 / Spring Boot  │
-                    │  Port 8080              │
-                    └──┬─────────┬─────────┬──┘
-                       │         │         │
-                  gRPC │    JDBC │   cache │
-                       ▼         │         ▼
-               ┌───────────────┐ │  ┌───────────────┐
-               │  hold-svc     │ │  │  Redis        │
-               │  Go, port 9090│ │  │  read cache   │
-               └───────┬───────┘ │  └───────────────┘
-                  JDBC │         │
-                       ▼         ▼
-               ┌─────────────────────────────┐
-               │         PostgreSQL          │
-               │       source of truth       │
-               └─────────────────────────────┘
+ Next.js frontend ──► HTTP + JWT ──► booking-api (Java 25, Spring Boot 4.1)
+                                     │        │            │
+                              gRPC   │  gRPC  │      JDBC  │  cache
+                                     ▼        ▼            ▼          ▼
+                             hold-svc (Go)  payment-svc  PostgreSQL   Redis
+                                     │      (Java)         ▲  ▲
+                                     └─────────────────────┘  │ schema "payment"
+                                                              │
+ booking-api ──publish (async, best effort)──► SNS ──► SQS ──► notification-svc (Go)
 ```
-
-booking-api and hold-svc share one PostgreSQL database. This is intentional: it keeps a single transactional authority for booking state and avoids distributed transactions on the concurrency-critical path.
-
-### Components
 
 | Component | Technology | Responsibility |
 |---|---|---|
-| booking-api | Java 25, Spring Boot 4.1 | REST entry point. Owns event, seat, booking, and cache endpoints, plus the expiry sweeper for stale holds. |
-| hold-svc | Go, gRPC | Owns the seat reservation primitive (`ReserveSeat`, `ReleaseSeat`). gRPC only, no HTTP. |
-| PostgreSQL | PostgreSQL | Source of truth for all bookings. Enforces correctness through locks and constraints. |
-| Redis | Redis | Read-through cache for seat availability. Optimization only. |
+| booking-api | Java 25, Spring Boot 4.1, JWT auth | REST API, booking lifecycle, expiry sweeper, event publishing |
+| hold-svc | Go, gRPC (port 9090) | The seat reservation primitive: `ReserveSeat`, `ReleaseSeat` |
+| payment-svc | Java, Spring Boot, gRPC (port 9091) | Idempotent authorize, capture and void against a mock provider |
+| notification-svc | Go | Consumes booking events from SQS |
+| PostgreSQL 18 | | Source of truth, shared by booking-api, hold-svc and payment-svc (schema `payment`) |
+| Redis | | Cache for per-event seat-count summaries |
+| frontend | Next.js | Register, browse events, hold and confirm seats |
 
-See [`docs/architecture.md`](docs/architecture.md) for the full design and [`docs/adr/`](docs/adr/) for decision records.
+Details: [`docs/architecture.md`](docs/architecture.md). Decisions: [`docs/adr/`](docs/adr/).
 
-## Correctness Invariants
+## Run it locally
 
-1. A seat has at most one `CONFIRMED` booking.
-2. A seat has at most one active `HELD` booking.
-3. No LLM or external agent may mutate booking, inventory, or payment state.
-4. Redis is never the sole correctness mechanism.
+Prerequisites: Java 25, Go (version in `backend/hold-svc/go.mod`), Docker with Compose, Node 22, `jq` and
+[k6](https://k6.io) for the smoke test and load tests. `protoc` is only needed if you change a `.proto`.
 
-Enforcement:
+```bash
+# 1. Infrastructure (LocalStack provides SNS and SQS)
+docker compose up -d postgres redis localstack
 
-- Partial unique indexes on `bookings(seat_id)` for `HELD` and `CONFIRMED` statuses
-- `SELECT ... FOR UPDATE` row locks inside the hold transaction
-- An optimistic `@Version` field on the `Booking` entity as a defensive layer
+# 2. booking-api (dev profile: Flyway migrates and seeds 100,000 seats)
+cd backend/booking-api
+./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
+#    without LocalStack: append -Dspring-boot.run.arguments=--seatforge.events.publisher=noop
 
-## Getting Started
+# 3. hold-svc (new terminal)
+cd backend/hold-svc
+DATABASE_URL='postgres://seatforge:seatforge@localhost:5432/seatforge?sslmode=disable' GRPC_PORT=9090 go run ./cmd/server
 
-### Prerequisites
+# 4. payment-svc (new terminal; confirming a booking needs it)
+cd backend/payment-svc
+./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
 
-- Java 25
-- Maven 3.6.3+ (the project ships `mvnw`)
-- Go 1.22+
-- Docker and Docker Compose
-- `protoc`, `protoc-gen-go`, and `protoc-gen-go-grpc`
+# 5. notification-svc (optional; needs LocalStack)
+cd backend/notification-svc
+export SEATFORGE_QUEUE_URL="$(docker exec seatforge-localstack awslocal sqs get-queue-url \
+  --queue-name seatforge-notifications --query QueueUrl --output text)"
+export AWS_ENDPOINT_URL=http://localhost:4566
+go run ./cmd/consumer
 
-### Run locally
-
-1. Start the dependencies:
-
-   ```bash
-   docker compose up -d postgres redis
-   ```
-
-2. Start the Go hold service:
-
-   ```bash
-   cd backend/hold-svc
-   export DATABASE_URL="postgres://seatforge:seatforge@localhost:5432/seatforge?sslmode=disable"
-   export GRPC_PORT=9090
-   make build
-   ./bin/hold-svc
-   ```
-
-3. Start the Java booking API:
-
-   ```bash
-   cd backend/booking-api
-   ./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
-   ```
-
-   Under the `dev` profile, Flyway applies migrations and seeds 1000 seats on startup.
+# 6. frontend (optional)
+cd frontend && npm install && npm run dev      # http://localhost:3000
+```
 
 ### Smoke test
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/bookings/holds \
-  -H 'Content-Type: application/json' \
-  -d '{"seatId":100,"userId":"demo-user"}'
+TOKEN=$(curl -s -X POST localhost:8080/api/v1/auth/register -H 'Content-Type: application/json' \
+  -d '{"email":"demo@example.test","password":"demo-password-123"}' | jq -r .token)
+
+curl -s -X POST localhost:8080/api/v1/bookings/holds \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"seatId":100}'
 ```
 
-A second hold request for the same seat returns `409 Conflict`.
+Another user holding seat 100 gets `409 Conflict`. Confirm with `POST /api/v1/bookings/{id}/confirm`.
 
-## Testing
-
-Go (with the race detector):
+## Tests
 
 ```bash
-cd backend/hold-svc
-export DATABASE_URL="postgres://seatforge:seatforge@localhost:5432/seatforge?sslmode=disable"
-go test -race ./...
+# booking-api and payment-svc (Testcontainers needs Docker)
+cd backend/booking-api && ./mvnw verify
+cd backend/payment-svc && ./mvnw verify
+
+# hold-svc
+cd backend/hold-svc && go test -race ./...
+docker compose up -d postgres
+DATABASE_URL='postgres://seatforge:seatforge@localhost:5432/seatforge?sslmode=disable' make test-integration
 ```
 
-Java:
+The hold-svc integration tests create a throwaway database per test from booking-api's real Flyway
+migrations, so they never touch your dev data. Two Java tests remain `@Disabled`; the invariants they
+targeted are covered by the tests in the table above. CI runs everything in
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-```bash
-cd backend/booking-api
-./mvnw clean verify
-```
+Load and correctness runs against the full stack: see [`load-testing/README.md`](load-testing/README.md).
 
-Three Java integration tests covering the gRPC hop are currently `@Disabled` pending an in-process gRPC fake (see [ADR-0002](docs/adr/0002)). The end-to-end flow is verified manually with `curl` and `psql`.
-
-### Load testing
-
-See [`load-testing/README.md`](load-testing/README.md). The full stack must be running first: PostgreSQL, Redis, hold-svc, and booking-api. The scenario ramps hold requests from 0 to 700 virtual users (VUs) and runs a cached read baseline at 500 fixed VUs. Results are written to `load-testing/results/`, which is git-ignored.
-
-## Repository Layout
+## Repository layout
 
 ```text
 seatforge-ticketing/
 ├── backend/
 │   ├── booking-api/        Java, Spring Boot 4.1
-│   ├── hold-svc/           Go, gRPC
-│   ├── payment-svc/        planned
-│   └── notification-svc/   planned
-├── frontend/               planned
-├── agent/                  planned
-├── infra/cdk/              planned
-├── load-testing/           k6 scenarios
-├── docs/
-│   ├── architecture.md
-│   └── adr/
-├── docker-compose.yml
-└── README.md
+│   ├── hold-svc/           Go, gRPC (generated code in internal/pb is committed)
+│   ├── payment-svc/        Java, Spring Boot, gRPC
+│   └── notification-svc/   Go, SQS consumer
+├── frontend/               Next.js
+├── infra/localstack/       SNS/SQS bootstrap for local development
+├── load-testing/           k6 scenarios and SQL helpers
+├── docs/                   architecture.md and adr/
+├── agent/                  reserved (see Roadmap)
+└── docker-compose.yml
 ```
 
-## Roadmap
+## Status
 
-- [x] booking-api with concurrency-safe holds (PostgreSQL row locking)
-- [x] Redis read-through cache with explicit invalidation
-- [x] hold-svc in Go with gRPC; booking-api delegates holds
-- [ ] Load test the gRPC architecture with k6
-- [ ] payment-svc (Java) with idempotency keys
-- [ ] notification-svc (Go) consuming SQS
-- [ ] AWS CDK stack: ECS Fargate, ALB, RDS, ElastiCache
-- [ ] OpenTelemetry instrumentation across services
+Implemented: guarded booking lifecycle, JWT auth, payment authorize/capture/void with idempotency, async
+event delivery, frontend, CI.
 
-## Scope
+Planned: payment reconciliation job, transactional outbox for events, OpenTelemetry, AWS deployment
+(ADR-0006, still a proposal), an optional read-only seat-finding agent that can never mutate booking state.
 
-### Non-goals
+## Known limitations
 
-- This is a reference implementation, not a production service.
-- Real payment processing and a polished end-user frontend are out of scope.
-- Multi-region deployment and cross-database transactions are out of scope. Booking state lives in a single PostgreSQL instance by design.
-
-### Known limitations
-
-These are gaps to be closed, not design choices:
-
-- **No authentication or authorization.** Any caller can place or cancel holds.
-- **No transport security.** Service-to-service gRPC is plaintext; there is no TLS.
-- **Static service address.** `HoldServiceClient` uses a fixed hold-svc address; there is no service discovery.
-- **No distributed tracing.** Instrumentation is planned.
-- **Disabled integration tests.** See the Testing section.
-- **Duplicated proto contract.** The definition exists in both `booking-api` and `hold-svc`; a shared proto repository is planned.
-- **Stub services.** `payment-svc` and `notification-svc` do not exist yet.
+- **No refunds.** Cancelling a `CONFIRMED` booking is rejected (409) until payment-svc can refund.
+- **Authorizations can be orphaned.** A void is best-effort; without a reconciliation job (ADR-0003 follow-up)
+  a crash between authorize and confirm leaves an authorization behind.
+- **Events are best-effort.** They are published asynchronously after commit with a bounded queue and no outbox,
+  so they can be lost (ADR-0004).
+- **Service-to-service gRPC is plaintext and unauthenticated**, and service addresses are static.
+- **Not deployed.** ADR-0006 describes the target; nothing runs in AWS yet.
+- **Mock payment provider.** No real money movement.
+- **Local numbers only.** Load figures come from a single machine; ADR-0002's older numbers predate auth.

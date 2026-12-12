@@ -18,6 +18,8 @@ export class ApiError extends Error {
   }
 }
 
+type ErrorBody = { error?: string; message?: string };
+
 async function request<T>(
   path: string,
   init: RequestInit = {},
@@ -38,11 +40,22 @@ async function request<T>(
   }
 
   const text = await res.text();
-  const body = text ? JSON.parse(text) : null;
+  let body: unknown = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      if (res.ok) {
+        throw new ApiError(res.status, "BAD_RESPONSE", "The server returned an unreadable response.");
+      }
+      // Non-JSON error bodies (for example a proxy's HTML page) fall through to the generic message.
+    }
+  }
 
   if (!res.ok) {
-    const code = body?.error ?? `HTTP_${res.status}`;
-    const message = body?.message ?? `Request failed with status ${res.status}`;
+    const errorBody = (body ?? {}) as ErrorBody;
+    const code = errorBody.error ?? `HTTP_${res.status}`;
+    const message = errorBody.message ?? `Request failed with status ${res.status}`;
     throw new ApiError(res.status, code, message);
   }
 

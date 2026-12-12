@@ -76,6 +76,8 @@ function EventSeatContent({ params }: { params: Promise<{ id: string }> }) {
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setError("That seat is already held or booked. Pick another.");
+      } else if (err instanceof ApiError && err.status === 503) {
+        setError("Seat reservation is temporarily unavailable. Please try again in a moment.");
       } else if (err instanceof ApiError) {
         setError(err.message);
       } else {

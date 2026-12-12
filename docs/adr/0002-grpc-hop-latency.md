@@ -136,3 +136,10 @@ and should be documented as an ADR addendum when it lands.
   Unacceptable for a booking system. Rejected.
 - **Sharding by event.** Shifts the correctness problem to a coordination
   layer. Rejected as out of scope.
+
+**Added 2026-12-12 (post-ADR):** the k6 numbers above were produced with scenarios that
+predate JWT authentication (ADR-0005), the single active-booking index (V104) and the
+hold-svc validation and expiry changes. Those scenarios were removed because they send no
+Authorization header. `same-seat-race.js` (correctness under contention) and
+`distinct-seat-holds.js` (hold throughput) replace them. Treat the latency figures here as
+historical and re-measure before using them in sizing decisions.

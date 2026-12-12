@@ -240,3 +240,13 @@ signing key. That is not the case today.
 - Email verification.
 - Add a role to the JWT when admin endpoints exist.
 - Move `Booking.userId` to a UUID column type.
+
+**Added 2026-12-10 (post-ADR):** a booking that belongs to another user is now reported
+exactly like a missing one (404 "Booking not found: N") instead of 403, so sequential
+booking IDs cannot be probed for existence. The service-layer ownership check from this
+ADR is unchanged; only the response differs.
+
+**Added 2026-12-12 (post-ADR):** the "hash a non-Base64 secret to 32 bytes" fallback is
+removed. A non-Base64 or too-short secret now fails startup, because hashing made any
+guessable passphrase look like a valid key. SEATFORGE_JWT_SECRET must be Base64-encoded
+random bytes (openssl rand -base64 48).

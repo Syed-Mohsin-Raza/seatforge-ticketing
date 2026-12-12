@@ -194,3 +194,15 @@ the atomicity XA would provide.
 - **Webhook from provider.** The mock provider is synchronous. A real
   provider pushes events, which adds an endpoint and a different
   idempotency model.
+
+**Added 2026-12-09 (post-ADR):** the HELD -> CONFIRMED transition is now one guarded
+UPDATE (status = HELD, owner matches, hold_expires_at > clock_timestamp()), decided by
+its row count. If the guard fails after authorization, a duplicate confirm that already
+won is returned as is; otherwise the authorization is voided best-effort and the client
+gets 409. Payment declines map to 402, payment/hold outages to 503. Reconciliation of
+authorizations that could not be voided is still outstanding.
+
+**Added 2026-12-10 (post-ADR):** cancel is a guarded UPDATE that only affects HELD bookings.
+CONFIRMED bookings cannot be cancelled until a refund path exists (payment-svc supports
+Void for AUTHORIZED payments only); the API answers 409. The expiry sweeper expires each
+booking with its own guarded UPDATE using the database clock.

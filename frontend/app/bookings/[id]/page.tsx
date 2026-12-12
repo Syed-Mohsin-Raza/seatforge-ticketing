@@ -50,7 +50,9 @@ function BookingDetailContent({ params }: { params: Promise<{ id: string }> }) {
       if (err instanceof ApiError && err.status === 402) {
         setError("Payment failed. Try again or pick another seat.");
       } else if (err instanceof ApiError && err.status === 409) {
-        setError("Hold expired. Please pick another seat.");
+        setError(`${err.message}. Please pick another seat.`);
+      } else if (err instanceof ApiError && err.status === 503) {
+        setError("The payment service is temporarily unavailable. Please try again in a moment.");
       } else if (err instanceof ApiError) {
         setError(err.message);
       } else {

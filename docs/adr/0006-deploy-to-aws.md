@@ -84,15 +84,24 @@ Rejected:
 - **Separate databases per service** — ADR-0001 explicitly chose a shared
   database to preserve the single-transaction correctness guarantee.
 
-### Cache: ElastiCache Redis `cache.t3.micro`
+### Cache: in-process memory (ElastiCache rejected)
 
-Use **ElastiCache Redis** for the summary cache (`SeatAvailabilityCache`).
-`cache.t3.micro` is the smallest node type and consumes credits at about
-$12–15/month (estimate). Redis is an optimization only and never a source of
-truth (README, invariant 4), so removing it cannot affect correctness. If
-credits run low, bypass the summary cache and query the database directly;
-the summary query is cheap at demo scale. This is the first cost lever to
-pull (see Cost control).
+ElastiCache is a paid managed cache. Under the new AWS account model, its
+hourly cost consumes the $200 service credit, which expires after 6 months
+or when exhausted, whichever comes first. For a portfolio demo shown to
+recruiters over 2–3 months, spending credit on a cache that provides no
+visible value is the wrong tradeoff.
+
+The only cache in the application is the event seat summary
+(`SeatAvailabilityCache`). It stores small JSON objects per event, and the
+demo workload does not create read pressure that justifies a distributed
+cache. Replace it with an in-process `ConcurrentHashMap` with TTL
+expiration. If memory pressure ever appears, bypass the cache entirely and
+query PostgreSQL directly; the summary query is cheap at demo scale.
+
+Redis remains in `docker-compose.yml` for local development. The
+architecture still demonstrates that a cache can be introduced when
+warranted; the deploy simply declines to pay for one that isn't.
 
 ### Networking: public subnets, no NAT Gateway
 
@@ -169,10 +178,14 @@ receives.
 
 ### Provisioning and delivery
 
-- **Infrastructure as code:** AWS CDK, in `infra/cdk/`.
+- **Infrastructure as code:** HashiCorp Terraform, in `infra/terraform/`.
+  Terraform is chosen over AWS CDK for this portfolio project because it
+  demonstrates the most widely adopted IaC tool and produces a reviewable
+  `terraform plan` before every apply.
 - **Container registry:** Amazon ECR.
-- **CI/CD:** a GitHub Actions workflow that builds the images, pushes them to
-  ECR, and runs `cdk deploy`.
+- **CI/CD:** a GitHub Actions workflow that runs `terraform plan` on pull
+  requests and `terraform apply` on merge to `main`, after building and
+  pushing images to ECR.
 
 ### Region: `me-central-1` (UAE)
 
@@ -276,3 +289,6 @@ and apply these levers in order as needed:
   DLQ depth.
 - Cost review after the first week: is ElastiCache worth it, or should the
   summary cache be dropped to save ~$12/month?
+- Configure a remote Terraform backend (S3 + DynamoDB locking) before
+  storing real secrets in state. Until then, state is local and excluded
+  from git.
