@@ -1,5 +1,6 @@
 package com.seatforge.booking.event;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -24,14 +25,17 @@ public class SnsNotificationPublisher implements NotificationPublisher {
     private final SnsClient snsClient;
     private final JsonMapper jsonMapper;
     private final String topicArn;
+    private final MeterRegistry registry;
 
     public SnsNotificationPublisher(
             SnsClient snsClient,
             JsonMapper jsonMapper,
-            @Value("${seatforge.events.topic-arn}") String topicArn) {
+            @Value("${seatforge.events.topic-arn}") String topicArn,
+            MeterRegistry registry) {
         this.snsClient = snsClient;
         this.jsonMapper = jsonMapper;
         this.topicArn = topicArn;
+        this.registry = registry;
     }
 
     @Override
@@ -50,9 +54,11 @@ public class SnsNotificationPublisher implements NotificationPublisher {
                     .build();
 
             var response = snsClient.publish(request);
+            registry.counter("seatforge.events.published", "result", "ok").increment();
             log.info("Published {} event {} to SNS (messageId={})",
                     event.eventType(), event.eventId(), response.messageId());
         } catch (Exception e) {
+            registry.counter("seatforge.events.published", "result", "failed").increment();
             // One line at ERROR (the event is lost: there is no retry or outbox yet);
             // the full stack trace is available at DEBUG.
             log.error("Failed to publish {} event {} (event lost): {}: {}",

@@ -1,5 +1,6 @@
 package com.seatforge.booking.event;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -97,5 +98,31 @@ class AsyncNotificationPublisherTest {
         }
 
         assertThat(delivered.get()).isEqualTo(2);
+    }
+
+    @Test
+    void itCountsSubmittedAndDroppedEvents() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        NotificationPublisher blocked = e -> {
+            started.countDown();
+            await(release);
+        };
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        AsyncNotificationPublisher publisher = new AsyncNotificationPublisher(blocked, 1, 1, registry);
+
+        try {
+            publisher.publish(event());                                   // running
+            assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
+            publisher.publish(event());                                   // queued
+            publisher.publish(event());                                   // dropped
+            assertThat(registry.get("seatforge.events.queue.depth").gauge().value()).isEqualTo(1.0);
+        } finally {
+            release.countDown();
+            publisher.destroy();
+        }
+
+        assertThat(registry.counter("seatforge.events.submitted").count()).isEqualTo(3.0);
+        assertThat(registry.counter("seatforge.events.dropped").count()).isEqualTo(1.0);
     }
 }

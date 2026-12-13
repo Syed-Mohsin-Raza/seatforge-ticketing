@@ -1,5 +1,6 @@
 package com.seatforge.booking.security;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
@@ -19,8 +20,15 @@ public class SecurityConfig {
         this.jwtAuthFilter = jwtAuthFilter;
     }
 
+    /**
+     * @param metricsPublic when true, /actuator/prometheus is served without authentication
+     *                      (local development and trusted networks only). Every other actuator
+     *                      endpoint stays closed either way.
+     */
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    public SecurityFilterChain filterChain(
+            HttpSecurity http,
+            @Value("${seatforge.security.metrics-public:false}") boolean metricsPublic) throws Exception {
         http
                 .csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
@@ -32,11 +40,15 @@ public class SecurityConfig {
                     config.setAllowCredentials(false);
                     return config;
                 }))
-                .authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/api/v1/auth/**").permitAll()
-                        .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
-                        .requestMatchers("/actuator/**").denyAll()
-                        .anyRequest().authenticated())
+                .authorizeHttpRequests(auth -> {
+                    auth.requestMatchers("/api/v1/auth/**").permitAll();
+                    auth.requestMatchers("/actuator/health", "/actuator/health/**").permitAll();
+                    if (metricsPublic) {
+                        auth.requestMatchers("/actuator/prometheus").permitAll();
+                    }
+                    auth.requestMatchers("/actuator/**").denyAll();
+                    auth.anyRequest().authenticated();
+                })
                 .exceptionHandling(e -> e
                         .authenticationEntryPoint((request, response, ex) ->
                                 response.sendError(HttpStatus.UNAUTHORIZED.value(),
@@ -45,6 +57,7 @@ public class SecurityConfig {
 
         return http.build();
     }
+
     @Bean
     public UserDetailsService userDetailsService() {
         return username -> {

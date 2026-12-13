@@ -13,7 +13,9 @@ import com.seatforge.booking.repository.SeatRepository;
 import com.seatforge.booking.service.exceptions.DependencyUnavailableException;
 import com.seatforge.booking.service.exceptions.PaymentRequiredException;
 import com.seatforge.payment.v1.AuthorizeResponse;
+import com.seatforge.booking.service.BookingMetrics;
 import io.grpc.Status;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -49,8 +51,82 @@ class SeatReservationServiceTest {
     private final PaymentServiceClient paymentClient = mock(PaymentServiceClient.class);
     private final NotificationPublisher publisher = mock(NotificationPublisher.class);
 
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+
     private final SeatReservationService service = new SeatReservationService(
-            mock(SeatRepository.class), bookingRepository, cache, holdClient, paymentClient, publisher);
+            mock(SeatRepository.class), bookingRepository, cache, holdClient, paymentClient, publisher,
+            new BookingMetrics(meters));
+
+    private double count(String meter, String outcome) {
+        return meters.counter(meter, "outcome", outcome).count();
+    }
+
+    @Test
+    void metrics_aSuccessfulConfirm_isCountedOnce() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking confirmed = booking(BookingStatus.CONFIRMED, null, AUTH_ID);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(confirmed));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenReturn(authorization());
+        when(bookingRepository.confirmIfStillHeld(BOOKING_ID, USER_ID, AUTH_ID)).thenReturn(1);
+
+        service.confirmBooking(BOOKING_ID, USER);
+
+        assertThat(count("seatforge.confirms", "confirmed")).isEqualTo(1.0);
+    }
+
+    @Test
+    void metrics_aLostRaceAfterAuthorization_isCountedAsLostRace() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        Booking expired = booking(BookingStatus.EXPIRED, null, null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID))
+                .thenReturn(Optional.of(held), Optional.of(expired));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenReturn(authorization());
+        when(bookingRepository.confirmIfStillHeld(BOOKING_ID, USER_ID, AUTH_ID)).thenReturn(0);
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(count("seatforge.confirms", "lost_race")).isEqualTo(1.0);
+        assertThat(count("seatforge.confirms", "confirmed")).isZero();
+    }
+
+    @Test
+    void metrics_aPaymentOutage_isCountedAsUnavailable() {
+        Booking held = booking(BookingStatus.HELD, Instant.now().plusSeconds(300), null);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(held));
+        when(paymentClient.authorize(anyLong(), anyString(), anyLong(), anyString()))
+                .thenThrow(Status.UNAVAILABLE.asRuntimeException());
+
+        assertThatThrownBy(() -> service.confirmBooking(BOOKING_ID, USER))
+                .isInstanceOf(DependencyUnavailableException.class);
+
+        assertThat(count("seatforge.confirms", "payment_unavailable")).isEqualTo(1.0);
+    }
+
+    @Test
+    void metrics_aHoldConflict_isCounted() {
+        when(holdClient.reserveSeat(anyLong(), anyString(), any(Duration.class)))
+                .thenThrow(Status.ALREADY_EXISTS.asRuntimeException());
+
+        assertThatThrownBy(() -> service.holdSeat(SEAT_ID, USER_ID, Duration.ofMinutes(10)))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(count("seatforge.holds", "conflict")).isEqualTo(1.0);
+    }
+
+    @Test
+    void metrics_cancellingAConfirmedBooking_isCountedAsRejected() {
+        Booking confirmed = booking(BookingStatus.CONFIRMED, null, AUTH_ID);
+        when(bookingRepository.findByIdWithSeatAndEvent(BOOKING_ID)).thenReturn(Optional.of(confirmed));
+
+        assertThatThrownBy(() -> service.cancelBooking(BOOKING_ID, USER))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(count("seatforge.cancels", "rejected")).isEqualTo(1.0);
+    }
 
     // ---- confirm ---------------------------------------------------------
 

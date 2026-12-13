@@ -10,6 +10,9 @@ import com.seatforge.booking.grpc.HoldServiceClient;
 import com.seatforge.booking.grpc.PaymentServiceClient;
 import com.seatforge.booking.repository.BookingRepository;
 import com.seatforge.booking.repository.SeatRepository;
+import com.seatforge.booking.service.BookingMetrics.CancelOutcome;
+import com.seatforge.booking.service.BookingMetrics.ConfirmOutcome;
+import com.seatforge.booking.service.BookingMetrics.HoldOutcome;
 import com.seatforge.booking.service.exceptions.DependencyUnavailableException;
 import com.seatforge.booking.service.exceptions.PaymentRequiredException;
 import com.seatforge.hold.v1.ReserveSeatResponse;
@@ -39,19 +42,22 @@ public class SeatReservationService {
     private final HoldServiceClient holdServiceClient;
     private final PaymentServiceClient paymentServiceClient;
     private final NotificationPublisher notificationPublisher;
+    private final BookingMetrics metrics;
 
     public SeatReservationService(SeatRepository seatRepository,
                                   BookingRepository bookingRepository,
                                   SeatAvailabilityCache cache,
                                   HoldServiceClient holdServiceClient,
                                   PaymentServiceClient paymentServiceClient,
-                                  NotificationPublisher notificationPublisher) {
+                                  NotificationPublisher notificationPublisher,
+                                  BookingMetrics metrics) {
         this.seatRepository = seatRepository;
         this.bookingRepository = bookingRepository;
         this.cache = cache;
         this.holdServiceClient = holdServiceClient;
         this.paymentServiceClient = paymentServiceClient;
         this.notificationPublisher = notificationPublisher;
+        this.metrics = metrics;
     }
 
     public Booking holdSeat(Long seatId, String userId, Duration holdDuration) {
@@ -76,6 +82,7 @@ public class SeatReservationService {
                 saved.getEvent().getId(),
                 saved.getUserId(),
                 saved.getHoldExpiresAt()));
+        metrics.hold(HoldOutcome.CREATED);
         return saved;
     }
 
@@ -100,16 +107,19 @@ public class SeatReservationService {
 
         if (booking.getStatus() == BookingStatus.CONFIRMED) {
             log.info("Confirm idempotent hit for booking {}", bookingId);
+            metrics.confirm(ConfirmOutcome.ALREADY_CONFIRMED);
             return booking;
         }
 
         if (booking.getStatus() != BookingStatus.HELD) {
+            metrics.confirm(ConfirmOutcome.NOT_HELD);
             throw new IllegalStateException(
                     "Only HELD bookings can be confirmed, current status: " + booking.getStatus());
         }
 
         if (booking.getHoldExpiresAt() != null
                 && Instant.now().isAfter(booking.getHoldExpiresAt())) {
+            metrics.confirm(ConfirmOutcome.HOLD_EXPIRED);
             throw new IllegalStateException("Hold has expired");
         }
 
@@ -145,6 +155,7 @@ public class SeatReservationService {
                 saved.getEvent().getId(),
                 saved.getUserId(),
                 saved.getPaymentAuthorizationId()));
+        metrics.confirm(ConfirmOutcome.CONFIRMED);
         return saved;
     }
 
@@ -159,6 +170,7 @@ public class SeatReservationService {
 
         if (booking.getStatus() == BookingStatus.CANCELLED) {
             log.info("Cancel idempotent hit for booking {}", bookingId);
+            metrics.cancel(CancelOutcome.ALREADY_CANCELLED);
             return booking;
         }
         ensureCancellable(booking.getStatus());
@@ -170,10 +182,13 @@ public class SeatReservationService {
         if (updated == 0) {
             if (current.getStatus() == BookingStatus.CANCELLED) {
                 log.info("Concurrent cancel for booking {} already completed", bookingId);
+                metrics.cancel(CancelOutcome.ALREADY_CANCELLED);
                 return current;
             }
-            ensureCancellable(current.getStatus());
-            throw new IllegalStateException("Booking could not be cancelled, please retry");
+            metrics.cancel(CancelOutcome.LOST_RACE);
+            throw new IllegalStateException(current.getStatus() == BookingStatus.HELD
+                    ? "Booking could not be cancelled, please retry"
+                    : notCancellableMessage(current.getStatus()));
         }
 
         Long eventId = current.getEvent().getId();
@@ -186,6 +201,7 @@ public class SeatReservationService {
                 current.getSeat().getId(),
                 current.getEvent().getId(),
                 current.getUserId()));
+        metrics.cancel(CancelOutcome.CANCELLED);
         return current;
     }
 
@@ -213,13 +229,17 @@ public class SeatReservationService {
         return new IllegalArgumentException("Booking not found: " + bookingId);
     }
 
-    private static void ensureCancellable(BookingStatus status) {
-        if (status == BookingStatus.CONFIRMED) {
-            throw new IllegalStateException(CONFIRMED_NOT_CANCELLABLE);
-        }
+    private void ensureCancellable(BookingStatus status) {
         if (status != BookingStatus.HELD) {
-            throw new IllegalStateException("Booking cannot be cancelled from status: " + status);
+            metrics.cancel(CancelOutcome.REJECTED);
+            throw new IllegalStateException(notCancellableMessage(status));
         }
+    }
+
+    private static String notCancellableMessage(BookingStatus status) {
+        return status == BookingStatus.CONFIRMED
+                ? CONFIRMED_NOT_CANCELLABLE
+                : "Booking cannot be cancelled from status: " + status;
     }
 
     private AuthorizeResponse authorizePayment(long bookingId, String userId,
@@ -230,6 +250,11 @@ public class SeatReservationService {
             Status.Code code = e.getStatus().getCode();
             log.warn("Authorize failed for booking {}: {} {}",
                     bookingId, code, e.getStatus().getDescription());
+            metrics.confirm(switch (code) {
+                case FAILED_PRECONDITION -> ConfirmOutcome.PAYMENT_DECLINED;
+                case UNAVAILABLE, DEADLINE_EXCEEDED -> ConfirmOutcome.PAYMENT_UNAVAILABLE;
+                default -> ConfirmOutcome.PAYMENT_ERROR;
+            });
             throw switch (code) {
                 case FAILED_PRECONDITION ->
                         new PaymentRequiredException("Payment authorization was declined", e);
@@ -253,10 +278,12 @@ public class SeatReservationService {
             // A concurrent duplicate confirm won. Both calls share one authorization,
             // so it must NOT be voided here.
             log.info("Concurrent confirm for booking {} already completed", bookingId);
+            metrics.confirm(ConfirmOutcome.DUPLICATE_WON);
             return current;
         }
 
         voidAuthorizationBestEffort(bookingId, authorizationId);
+        metrics.confirm(ConfirmOutcome.LOST_RACE);
         throw new IllegalStateException(current.getStatus() == BookingStatus.HELD
                 ? "Hold has expired"
                 : "Booking can no longer be confirmed, current status: " + current.getStatus());
@@ -276,18 +303,24 @@ public class SeatReservationService {
     private RuntimeException mapHoldFailure(Long seatId, StatusRuntimeException e) {
         Status.Code code = e.getStatus().getCode();
         return switch (code) {
-            case ALREADY_EXISTS ->
-                    new IllegalStateException("Seat already held or confirmed: " + seatId);
-            case NOT_FOUND ->
-                    new IllegalArgumentException("Seat not found: " + seatId);
+            case ALREADY_EXISTS -> {
+                metrics.hold(HoldOutcome.CONFLICT);
+                yield new IllegalStateException("Seat already held or confirmed: " + seatId);
+            }
+            case NOT_FOUND -> {
+                metrics.hold(HoldOutcome.NOT_FOUND);
+                yield new IllegalArgumentException("Seat not found: " + seatId);
+            }
             case UNAVAILABLE, DEADLINE_EXCEEDED -> {
                 log.warn("Hold service unavailable for seat {}: {}", seatId, code);
+                metrics.hold(HoldOutcome.UNAVAILABLE);
                 yield new DependencyUnavailableException(
                         "Hold service is unavailable; retry shortly", e);
             }
             default -> {
                 log.error("Unexpected hold service error for seat {}: {} {}",
                         seatId, code, e.getStatus().getDescription());
+                metrics.hold(HoldOutcome.ERROR);
                 yield new RuntimeException("Unexpected hold service error", e);
             }
         };

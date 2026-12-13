@@ -9,6 +9,7 @@ import com.seatforge.payment.v1.VoidRequest;
 import com.seatforge.payment.v1.VoidResponse;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -22,13 +23,16 @@ public class PaymentServiceClient {
     private final PaymentServiceGrpc.PaymentServiceBlockingStub stub;
 
     public PaymentServiceClient(
-            @Value("${seatforge.payment-svc.address:localhost:9091}") String address) {
+            @Value("${seatforge.payment-svc.address:localhost:9091}") String address,
+            MeterRegistry registry) {
         String[] parts = address.split(":");
         String host = parts[0];
         int port = parts.length > 1 ? Integer.parseInt(parts[1]) : 9091;
 
         this.channel = ManagedChannelBuilder.forAddress(host, port)
                 .usePlaintext()
+                .intercept(new RequestIdClientInterceptor(),
+                        new GrpcClientMetricsInterceptor(registry, "payment-svc"))
                 .build();
         this.stub = PaymentServiceGrpc.newBlockingStub(channel);
     }

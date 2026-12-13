@@ -66,7 +66,7 @@ func Listen(port int, server *Server, logger *slog.Logger) (*grpc.Server, net.Li
 		return nil, nil, fmt.Errorf("listen: %w", err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(LoggingInterceptor(logger)))
 	pb.RegisterHoldServiceServer(grpcServer, server)
 	reflection.Register(grpcServer)
 

@@ -1,5 +1,8 @@
 package com.seatforge.booking.event;
 
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -23,24 +26,35 @@ public class AsyncNotificationPublisher implements NotificationPublisher, Dispos
     private static final Logger log = LoggerFactory.getLogger(AsyncNotificationPublisher.class);
 
     private final NotificationPublisher delegate;
+    private final MeterRegistry registry;
     private final ThreadPoolExecutor executor;
 
     public AsyncNotificationPublisher(NotificationPublisher delegate, int threads, int queueCapacity) {
+        this(delegate, threads, queueCapacity, new SimpleMeterRegistry());
+    }
+
+    public AsyncNotificationPublisher(NotificationPublisher delegate, int threads, int queueCapacity,
+                                      MeterRegistry registry) {
         this.delegate = delegate;
+        this.registry = registry;
         this.executor = new ThreadPoolExecutor(
                 threads, threads,
                 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity),
                 Thread.ofPlatform().name("event-publisher-", 0).daemon(true).factory(),
                 (task, pool) -> {
+                    registry.counter("seatforge.events.dropped").increment();
                     PublishTask dropped = (PublishTask) task;
                     log.warn("Event queue is full or stopped; dropping {} event {}",
                             dropped.event().eventType(), dropped.event().eventId());
                 });
+        Gauge.builder("seatforge.events.queue.depth", executor, e -> e.getQueue().size())
+                .register(registry);
     }
 
     @Override
     public void publish(BookingEvent event) {
+        registry.counter("seatforge.events.submitted").increment();
         executor.execute(new PublishTask(delegate, event));
     }
 
