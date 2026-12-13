@@ -5,10 +5,11 @@ import com.seatforge.hold.v1.ReserveSeatRequest;
 import com.seatforge.hold.v1.ReserveSeatResponse;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
@@ -19,8 +20,8 @@ public class HoldServiceClient {
     private final HoldServiceGrpc.HoldServiceBlockingStub stub;
 
     public HoldServiceClient(
-            @Value("${seatforge.hold-svc.address:localhost:9090}")
-            String address) {
+            @Value("${seatforge.hold-svc.address:localhost:9090}") String address,
+            MeterRegistry registry) {
         String hostPort = address.replace("static://", "").replace("dns:///", "");
         String[] parts = hostPort.split(":");
         String host = parts[0];
@@ -28,6 +29,8 @@ public class HoldServiceClient {
 
         this.channel = ManagedChannelBuilder.forAddress(host, port)
                 .usePlaintext()
+                .intercept(new RequestIdClientInterceptor(),
+                        new GrpcClientMetricsInterceptor(registry, "hold-svc"))
                 .build();
         this.stub = HoldServiceGrpc.newBlockingStub(channel);
     }

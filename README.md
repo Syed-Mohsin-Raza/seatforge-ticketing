@@ -110,6 +110,20 @@ targeted are covered by the tests in the table above. CI runs everything in
 
 Load and correctness runs against the full stack: see [`load-testing/README.md`](load-testing/README.md).
 
+## Observability
+
+- **Metrics** (Micrometer): `seatforge_holds_total`, `seatforge_confirms_total` and `seatforge_cancels_total`
+  (tag `outcome`), `seatforge_holds_expired_total`, `seatforge_events_submitted_total`,
+  `seatforge_events_dropped_total`, `seatforge_events_published_total{result}`,
+  `seatforge_events_queue_depth`, and `seatforge_grpc_client_duration_seconds` (tags `target`, `method`, `code`),
+  plus the standard `http_server_requests_*`. `/actuator/prometheus` is closed unless
+  `seatforge.security.metrics-public=true` (on in the `dev` profile only).
+- **Correlation:** every response carries `X-Request-Id`; booking-api logs it (`[req=...]`) and forwards it to
+  hold-svc as `x-request-id`, which logs it on every call.
+- **Structured logs:** set `LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash` for JSON logs from the Java services;
+  hold-svc already logs JSON.
+- **Not yet:** distributed tracing (OpenTelemetry) and metrics from payment-svc and hold-svc.
+
 ## Repository layout
 
 ```text

@@ -1,5 +1,6 @@
 package com.seatforge.booking.event;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -22,6 +23,7 @@ public class EventPublishingConfig {
     @Primary
     public NotificationPublisher asyncNotificationPublisher(
             List<NotificationPublisher> candidates,
+            MeterRegistry registry,
             @Value("${seatforge.events.async.threads:2}") int threads,
             @Value("${seatforge.events.async.queue-capacity:1000}") int queueCapacity) {
 
@@ -34,6 +36,6 @@ public class EventPublishingConfig {
 
         log.info("Event publisher: {} (async, {} threads, queue capacity {})",
                 delegate.getClass().getSimpleName(), threads, queueCapacity);
-        return new AsyncNotificationPublisher(delegate, threads, queueCapacity);
+        return new AsyncNotificationPublisher(delegate, threads, queueCapacity, registry);
     }
 }

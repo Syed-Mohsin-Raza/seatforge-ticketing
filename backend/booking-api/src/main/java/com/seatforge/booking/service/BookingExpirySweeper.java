@@ -24,10 +24,14 @@ public class BookingExpirySweeper {
 
     private final BookingRepository bookingRepository;
     private final SeatAvailabilityCache cache;
+    private final BookingMetrics metrics;
 
-    public BookingExpirySweeper(BookingRepository bookingRepository, SeatAvailabilityCache cache) {
+    public BookingExpirySweeper(BookingRepository bookingRepository,
+                                SeatAvailabilityCache cache,
+                                BookingMetrics metrics) {
         this.bookingRepository = bookingRepository;
         this.cache = cache;
+        this.metrics = metrics;
     }
 
     @Scheduled(
@@ -60,6 +64,7 @@ public class BookingExpirySweeper {
             cache.invalidate(eventId);
             cache.invalidateSummary(eventId);
         });
+        metrics.holdsExpired(expired);
         log.info("Expired {} of {} candidate holds, invalidated {} event caches",
                 expired, candidates.size(), affectedEventIds.size());
     }
