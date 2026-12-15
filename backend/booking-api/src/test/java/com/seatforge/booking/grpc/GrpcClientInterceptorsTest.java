@@ -17,6 +17,18 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 class GrpcClientInterceptorsTest {
@@ -132,5 +144,50 @@ class GrpcClientInterceptorsTest {
         }, new Metadata());
 
         assertThat(fake.headers.get(RequestIdClientInterceptor.HEADER)).isNull();
+    }
+
+    @Test
+    void tracingInterceptor_injectsTheTraceContextAndEndsTheSpan() {
+        Tracer tracer = mock(Tracer.class);
+        Span span = mock(Span.class, RETURNS_SELF);
+        when(tracer.nextSpan()).thenReturn(span);
+        Propagator propagator = mock(Propagator.class);
+        doAnswer(invocation -> {
+            Propagator.Setter<Object> setter = invocation.getArgument(2);
+            setter.set(invocation.getArgument(1), "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+            return null;
+        }).when(propagator).inject(any(), any(), any());
+
+        FakeCall fake = new FakeCall();
+        ClientCall<String, String> call = new TracingClientInterceptor(tracer, propagator, "hold-svc")
+                .interceptCall(METHOD, CallOptions.DEFAULT, channelReturning(fake));
+        call.start(new ClientCall.Listener<String>() {
+        }, new Metadata());
+        fake.listener.onClose(Status.OK, new Metadata());
+
+        assertThat(fake.headers.get(Metadata.Key.of("traceparent", Metadata.ASCII_STRING_MARSHALLER)))
+                .startsWith("00-4bf92f3577b34da6a3ce929d0e0e4736");
+        verify(span).tag("rpc.grpc.status_code", "OK");
+        verify(span).end();
+        verify(span, never()).error(any(Throwable.class));
+    }
+
+    @Test
+    void tracingInterceptor_marksTheSpanAsFailedWhenTheCallFails() {
+        Tracer tracer = mock(Tracer.class);
+        Span span = mock(Span.class, RETURNS_SELF);
+        when(tracer.nextSpan()).thenReturn(span);
+
+        FakeCall fake = new FakeCall();
+        ClientCall<String, String> call = new TracingClientInterceptor(tracer, mock(Propagator.class), "hold-svc")
+                .interceptCall(METHOD, CallOptions.DEFAULT, channelReturning(fake));
+        call.start(new ClientCall.Listener<String>() {
+        }, new Metadata());
+        fake.listener.onClose(Status.UNAVAILABLE, new Metadata());
+
+        verify(span).tag("rpc.grpc.status_code", "UNAVAILABLE");
+        verify(span).error(any(Throwable.class));
+        verify(span).end();
     }
 }

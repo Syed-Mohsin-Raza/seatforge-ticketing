@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"testing"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -68,5 +69,27 @@ func TestLoggingInterceptor_SuccessLogsAtInfo(t *testing.T) {
 
 	if line["code"] != "OK" || line["level"] != "INFO" {
 		t.Fatalf("expected OK at INFO, got %v at %v", line["code"], line["level"])
+	}
+}
+
+func TestLoggingInterceptor_IncludesTheTraceIDWhenPresent(t *testing.T) {
+	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: trace.FlagsSampled,
+	}))
+
+	line := runInterceptor(t, ctx, nil)
+
+	if line["trace_id"] != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Fatalf("expected the trace id in the log line, got %v", line["trace_id"])
 	}
 }

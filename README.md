@@ -47,6 +47,8 @@ Details: [`docs/architecture.md`](docs/architecture.md). Decisions: [`docs/adr/`
 
 ## Run it locally
 
+Quick start: `scripts/dev.sh up` (see the header of that script for the `LOCALSTACK`, `TRACING` and `FRONTEND` switches); the manual steps below do the same thing one terminal at a time.
+
 Prerequisites: Java 25, Go (version in `backend/hold-svc/go.mod`), Docker with Compose, Node 22, `jq` and
 [k6](https://k6.io) for the smoke test and load tests. `protoc` is only needed if you change a `.proto`.
 
@@ -122,7 +124,18 @@ Load and correctness runs against the full stack: see [`load-testing/README.md`]
   hold-svc as `x-request-id`, which logs it on every call.
 - **Structured logs:** set `LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash` for JSON logs from the Java services;
   hold-svc already logs JSON.
-- **Not yet:** distributed tracing (OpenTelemetry) and metrics from payment-svc and hold-svc.
+- **Tracing:** off by default. To see one hold as a single trace across booking-api and hold-svc:
+
+  ```bash
+  docker compose --profile tracing up -d jaeger          # UI: http://localhost:16686
+  # booking-api
+  TRACING_SAMPLING_PROBABILITY=1.0 ./mvnw spring-boot:run -Dspring-boot.run.profiles=dev \
+    -Dspring-boot.run.arguments=--seatforge.events.publisher=noop
+  # hold-svc
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 DATABASE_URL=... GRPC_PORT=9090 go run ./cmd/server
+  ```
+
+  Not yet: traces from payment-svc, database spans, and metrics from payment-svc and hold-svc.
 
 ## Repository layout
 

@@ -48,6 +48,15 @@ services:
       timeout: 5s
       retries: 20
 
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.20.0
+    container_name: seatforge-jaeger
+    profiles: ["tracing"]
+    ports:
+      - "127.0.0.1:16686:16686"   # UI
+      - "127.0.0.1:4317:4317"     # OTLP gRPC
+      - "127.0.0.1:4318:4318"     # OTLP HTTP
+
   hold-svc:
     build:
       context: ./backend/hold-svc

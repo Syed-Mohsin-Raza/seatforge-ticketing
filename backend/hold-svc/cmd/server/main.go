@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/Syed-Mohsin-Raza/seatforge-ticketing/backend/hold-svc/internal/config"
 	"github.com/Syed-Mohsin-Raza/seatforge-ticketing/backend/hold-svc/internal/db"
 	grpcserver "github.com/Syed-Mohsin-Raza/seatforge-ticketing/backend/hold-svc/internal/grpc"
 	"github.com/Syed-Mohsin-Raza/seatforge-ticketing/backend/hold-svc/internal/hold"
+	"github.com/Syed-Mohsin-Raza/seatforge-ticketing/backend/hold-svc/internal/telemetry"
 )
 
 func main() {
@@ -25,6 +27,19 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	shutdownTracing, err := telemetry.Setup(ctx, "hold-svc")
+	if err != nil {
+		logger.Error("tracing setup failed; continuing without tracing", "err", err)
+		shutdownTracing = func(context.Context) error { return nil }
+	}
+	defer func() {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer flushCancel()
+		if err := shutdownTracing(flushCtx); err != nil {
+			logger.Error("tracing shutdown failed", "err", err)
+		}
+	}()
 
 	database, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
