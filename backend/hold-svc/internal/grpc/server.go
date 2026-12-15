@@ -10,6 +10,7 @@ import (
 
 	"github.com/Syed-Mohsin-Raza/seatforge-ticketing/backend/hold-svc/internal/hold"
 	"github.com/Syed-Mohsin-Raza/seatforge-ticketing/backend/hold-svc/internal/pb"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
@@ -66,7 +67,10 @@ func Listen(port int, server *Server, logger *slog.Logger) (*grpc.Server, net.Li
 		return nil, nil, fmt.Errorf("listen: %w", err)
 	}
 
-	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(LoggingInterceptor(logger)))
+	grpcServer := grpc.NewServer(
+		grpc.StatsHandler(otelgrpc.NewServerHandler()),
+		grpc.ChainUnaryInterceptor(LoggingInterceptor(logger)),
+	)
 	pb.RegisterHoldServiceServer(grpcServer, server)
 	reflection.Register(grpcServer)
 

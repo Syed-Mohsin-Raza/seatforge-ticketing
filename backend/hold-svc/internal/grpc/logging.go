@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -13,9 +14,9 @@ import (
 
 const requestIDHeader = "x-request-id"
 
-// LoggingInterceptor writes one structured line per unary call: method, status code, latency and
-// the request id forwarded by booking-api. Expected business outcomes log at INFO, anything
-// else at ERROR.
+// LoggingInterceptor writes one structured line per unary call: method, status code, latency,
+// the request id forwarded by booking-api and, when the call is part of a trace, the trace id.
+// Expected business outcomes log at INFO, anything else at ERROR.
 func LoggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		start := time.Now()
@@ -29,12 +30,17 @@ func LoggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 			level = slog.LevelError
 		}
 
-		logger.LogAttrs(ctx, level, "grpc request",
+		attrs := []slog.Attr{
 			slog.String("method", info.FullMethod),
 			slog.String("code", code.String()),
 			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 			slog.String("request_id", requestID(ctx)),
-		)
+		}
+		if spanContext := trace.SpanContextFromContext(ctx); spanContext.HasTraceID() {
+			attrs = append(attrs, slog.String("trace_id", spanContext.TraceID().String()))
+		}
+
+		logger.LogAttrs(ctx, level, "grpc request", attrs...)
 		return resp, err
 	}
 }

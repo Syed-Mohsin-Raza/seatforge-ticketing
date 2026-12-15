@@ -10,7 +10,10 @@ import com.seatforge.payment.v1.VoidResponse;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
 import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -24,15 +27,16 @@ public class PaymentServiceClient {
 
     public PaymentServiceClient(
             @Value("${seatforge.payment-svc.address:localhost:9091}") String address,
-            MeterRegistry registry) {
+            MeterRegistry registry,
+            ObjectProvider<Tracer> tracer,
+            ObjectProvider<Propagator> propagator) {
         String[] parts = address.split(":");
         String host = parts[0];
         int port = parts.length > 1 ? Integer.parseInt(parts[1]) : 9091;
 
         this.channel = ManagedChannelBuilder.forAddress(host, port)
                 .usePlaintext()
-                .intercept(new RequestIdClientInterceptor(),
-                        new GrpcClientMetricsInterceptor(registry, "payment-svc"))
+                .intercept(GrpcClientSupport.interceptorsFor("payment-svc", registry, tracer, propagator))
                 .build();
         this.stub = PaymentServiceGrpc.newBlockingStub(channel);
     }
