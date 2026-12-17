@@ -292,3 +292,9 @@ and apply these levers in order as needed:
 - Configure a remote Terraform backend (S3 + DynamoDB locking) before
   storing real secrets in state. Until then, state is local and excluded
   from git.
+
+**Added 2026-12-16 (post-ADR):** the first deployment targets ap-south-1 (Mumbai) instead of me-central-1
+and runs for about one month before being destroyed. ElastiCache is not used: booking-api runs with
+seatforge.cache.type=memory (an in-process cache), which is correct for a single task because the cache is only a
+read optimisation. The `aws` Spring profile reads every environment-specific value from environment variables,
+loads the demo seed data, and the services use the task role through the default AWS credential chain.

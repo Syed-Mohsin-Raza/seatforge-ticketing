@@ -1,0 +1,34 @@
+# Profile for the AWS (ECS Fargate) deployment. Everything environment-specific arrives as an
+# environment variable, so a missing value fails startup instead of silently using a local default:
+#   SPRING_DATASOURCE_URL, SPRING_DATASOURCE_USERNAME, SPRING_DATASOURCE_PASSWORD
+#   SEATFORGE_JWT_SECRET (Base64 random bytes), SEATFORGE_SNS_TOPIC_ARN
+#   SEATFORGE_HOLD_SVC_ADDRESS, SEATFORGE_PAYMENT_SVC_ADDRESS, AWS_REGION
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 10   # connection budget from ADR-0006
+  flyway:
+    # Demo deployment: also load the seed data (events and 100,000 seats).
+    locations: classpath:db/migration,classpath:db/dev
+
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true          # /actuator/health/liveness for the load balancer
+  health:
+    redis:
+      enabled: false           # no Redis in this deployment
+
+seatforge:
+  cache:
+    type: memory
+  events:
+    publisher: sns
+    topic-arn: ${SEATFORGE_SNS_TOPIC_ARN}
+  aws:
+    region: ${AWS_REGION:ap-south-1}
+  hold-svc:
+    address: ${SEATFORGE_HOLD_SVC_ADDRESS}
+  payment-svc:
+    address: ${SEATFORGE_PAYMENT_SVC_ADDRESS}

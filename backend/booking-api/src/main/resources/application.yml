@@ -60,6 +60,8 @@ seatforge:
     # Generate one with: openssl rand -base64 48
     secret: ${SEATFORGE_JWT_SECRET:dev-secret-change-me}
     ttl-minutes: 60
+  cache:
+    type: redis
 
 logging:
   pattern:

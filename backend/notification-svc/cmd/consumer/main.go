@@ -57,20 +57,20 @@ func main() {
 }
 
 func buildSQSClient(ctx context.Context, cfg config.Config) (*awssqs.Client, error) {
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
-		awsconfig.WithRegion(cfg.AWSRegion),
-		awsconfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(cfg.AWSAccessKey, cfg.AWSSecretKey, ""),
-		),
-	)
+	options := []func(*awsconfig.LoadOptions) error{awsconfig.WithRegion(cfg.AWSRegion)}
+	if cfg.AWSAccessKey != "" && cfg.AWSSecretKey != "" {
+		options = append(options, awsconfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(cfg.AWSAccessKey, cfg.AWSSecretKey, "")))
+	}
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, options...)
 	if err != nil {
 		return nil, err
 	}
 
-	client := awssqs.NewFromConfig(awsCfg, func(o *awssqs.Options) {
+	return awssqs.NewFromConfig(awsCfg, func(o *awssqs.Options) {
 		if cfg.AWSEndpoint != "" {
 			o.BaseEndpoint = &cfg.AWSEndpoint
 		}
-	})
-	return client, nil
+	}), nil
 }

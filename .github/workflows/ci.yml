@@ -116,3 +116,20 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: booking-api, context: backend/booking-api }
+          - { name: payment-svc, context: backend/payment-svc }
+          - { name: hold-svc, context: backend/hold-svc }
+          - { name: notification-svc, context: backend/notification-svc }
+          - { name: frontend, context: frontend }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build ${{ matrix.name }} image
+        run: docker build -t seatforge/${{ matrix.name }}:ci ${{ matrix.context }}
