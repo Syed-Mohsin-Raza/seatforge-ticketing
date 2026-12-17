@@ -1,15 +1,16 @@
-FROM golang:1.22-alpine AS build
+# syntax=docker/dockerfile:1
+
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN apk add --no-cache protobuf protobuf-dev
-RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && \
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-ENV PATH="/root/go/bin:${PATH}"
-RUN make build
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -o /out/hold-svc ./cmd/server
 
-FROM alpine:3.20
-RUN apk add --no-cache ca-certificates
-COPY --from=build /src/bin/hold-svc /usr/local/bin/hold-svc
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates && adduser -D -u 10001 seatforge
+COPY --from=build /out/hold-svc /usr/local/bin/hold-svc
+USER seatforge
+EXPOSE 9090
 ENTRYPOINT ["/usr/local/bin/hold-svc"]

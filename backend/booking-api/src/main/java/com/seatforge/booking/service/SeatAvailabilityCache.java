@@ -6,13 +6,13 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Service
 public class SeatAvailabilityCache {
@@ -22,13 +22,7 @@ public class SeatAvailabilityCache {
     private static final Duration JITTER_MAX = Duration.ofSeconds(15);
     private static final Duration TTL = Duration.ofSeconds(60);
 
-    private Duration ttlWithJitter() {
-        long jitterMillis = java.util.concurrent.ThreadLocalRandom.current()
-                .nextLong(JITTER_MAX.toMillis() + 1);
-        return BASE_TTL.plusMillis(jitterMillis);
-    }
-
-    private final StringRedisTemplate redis;
+    private final CacheStore store;
     private final JsonMapper jsonMapper;
     private final Counter cacheHits;
     private final Counter cacheMisses;
@@ -37,10 +31,10 @@ public class SeatAvailabilityCache {
     private final Counter summaryHits;
     private final Counter summaryMisses;
 
-    public SeatAvailabilityCache(StringRedisTemplate redis,
+    public SeatAvailabilityCache(CacheStore store,
                                  JsonMapper jsonMapper,
                                  MeterRegistry meterRegistry) {
-        this.redis = redis;
+        this.store = store;
         this.jsonMapper = jsonMapper;
         this.cacheHits = meterRegistry.counter("seat.cache.hits");
         this.cacheMisses = meterRegistry.counter("seat.cache.misses");
@@ -50,9 +44,13 @@ public class SeatAvailabilityCache {
         this.summaryMisses = meterRegistry.counter("seat.cache.summary.misses");
     }
 
+    private Duration ttlWithJitter() {
+        long jitterMillis = ThreadLocalRandom.current().nextLong(JITTER_MAX.toMillis() + 1);
+        return BASE_TTL.plusMillis(jitterMillis);
+    }
 
     public void invalidate(Long eventId) {
-        redis.delete(key(eventId));
+        store.delete(key(eventId));
         cacheInvalidations.increment();
     }
 
@@ -70,16 +68,15 @@ public class SeatAvailabilityCache {
 
     public Optional<EventSummaryResponse> getSummary(Long eventId) {
         String key = summaryKey(eventId);
-        String json = redis.opsForValue().get(key);
-        if (json == null) {
+        Optional<String> json = store.get(key);
+        if (json.isEmpty()) {
             return Optional.empty();
         }
         try {
-            EventSummaryResponse summary = jsonMapper.readValue(json, EventSummaryResponse.class);
-            return Optional.of(summary);
+            return Optional.of(jsonMapper.readValue(json.get(), EventSummaryResponse.class));
         } catch (Exception e) {
             log.warn("Summary cache deserialization failed for event {}, evicting key", eventId, e);
-            redis.delete(key);
+            store.delete(key);
             return Optional.empty();
         }
     }
@@ -87,7 +84,7 @@ public class SeatAvailabilityCache {
     public void putSummary(Long eventId, EventSummaryResponse summary) {
         try {
             String json = jsonMapper.writeValueAsString(summary);
-            redis.opsForValue().set(summaryKey(eventId), json, ttlWithJitter());
+            store.put(summaryKey(eventId), json, ttlWithJitter());
             cacheWrites.increment();
         } catch (Exception e) {
             log.warn("Summary cache serialization failed for event {}, skipping cache", eventId, e);
@@ -95,7 +92,7 @@ public class SeatAvailabilityCache {
     }
 
     public void invalidateSummary(Long eventId) {
-        redis.delete(summaryKey(eventId));
+        store.delete(summaryKey(eventId));
         cacheInvalidations.increment();
     }
 
@@ -106,20 +103,23 @@ public class SeatAvailabilityCache {
     public void recordSummaryHit() {
         summaryHits.increment();
     }
+
     public void recordSummaryMiss() {
         summaryMisses.increment();
     }
 
     public Optional<List<SeatResponse>> getByKey(String key) {
-        String json = redis.opsForValue().get(key);
-        if (json == null) return Optional.empty();
+        Optional<String> json = store.get(key);
+        if (json.isEmpty()) {
+            return Optional.empty();
+        }
         try {
             return Optional.of(jsonMapper.readValue(
-                    json,
+                    json.get(),
                     jsonMapper.getTypeFactory().constructCollectionType(List.class, SeatResponse.class)));
         } catch (Exception e) {
             log.warn("Cache deserialization failed for key {}, evicting", key, e);
-            redis.delete(key);
+            store.delete(key);
             return Optional.empty();
         }
     }
@@ -127,11 +127,10 @@ public class SeatAvailabilityCache {
     public void putByKey(String key, List<SeatResponse> seats) {
         try {
             String json = jsonMapper.writeValueAsString(seats);
-            redis.opsForValue().set(key, json, TTL);
+            store.put(key, json, TTL);
             cacheWrites.increment();
         } catch (Exception e) {
             log.warn("Cache serialization failed for key {}", key, e);
         }
     }
-
 }
